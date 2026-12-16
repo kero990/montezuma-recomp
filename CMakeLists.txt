@@ -454,12 +454,15 @@ if(IOS)
     # What SDL2's own iOS apps link. Add/remove here if the Mac build names a
     # missing symbol; this list has not been exercised on a Mac yet.
     # IOSurface/IOKit/Accelerate: what MoltenVK's static library references.
+    # CoreBluetooth/CoreHaptics: SDL2's iOS HID and rumble code (CoreHaptics
+    # in the current SDK release).  libc++: MoltenVK is a C++ static library.
     foreach(_fw UIKit Foundation CoreGraphics QuartzCore CoreFoundation
                 AudioToolbox AVFoundation CoreMotion GameController
                 Metal OpenGLES Security CoreVideo CoreMedia
-                IOSurface IOKit Accelerate)
+                IOSurface IOKit Accelerate CoreBluetooth CoreHaptics)
         target_link_libraries(montezuma PRIVATE "-framework ${_fw}")
     endforeach()
+    target_link_libraries(montezuma PRIVATE c++)
 endif()
 
 # --- Large stack: mechanically-translated call graph can recurse deeply -----
