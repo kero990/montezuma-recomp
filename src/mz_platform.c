@@ -169,9 +169,50 @@ static int asset_has_game(AAssetManager *mgr) {
 }
 
 /* --- Java bridge (SDLActivity.requestGameImport / gameImportState) -------- */
-static int gi_request(JNIEnv *env, jobject activity) {
-    jclass cls = (*env)->GetObjectClass(env, activity);
+
+/* AAssetManager_fromJava() wants an android.content.res.AssetManager, NOT the
+ * Activity.  Passing the Activity makes CheckJNI (on by default for a
+ * debuggable build) abort the whole process before the import dialog can
+ * appear -- exactly the "opens and immediately quits" symptom.  Resolve the
+ * AssetManager through Context.getAssets() instead, and never leave a pending
+ * JNI exception behind for the following calls. */
+static AAssetManager *asset_manager_for(JNIEnv *env, jobject activity) {
+    jclass cls;
     jmethodID mid;
+    jobject am;
+    AAssetManager *mgr;
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    cls = (*env)->GetObjectClass(env, activity);
+    if (!cls) return NULL;
+    mid = (*env)->GetMethodID(env, cls, "getAssets",
+                              "()Landroid/content/res/AssetManager;");
+    (*env)->DeleteLocalRef(env, cls);
+    if (!mid) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    am = (*env)->CallObjectMethod(env, activity, mid);   /* Context.getAssets */
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    if (!am) return NULL;
+    mgr = AAssetManager_fromJava(env, am);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        mgr = NULL;
+    }
+    (*env)->DeleteLocalRef(env, am);
+    return mgr;
+}
+
+static int gi_request(JNIEnv *env, jobject activity) {
+    jclass cls;
+    jmethodID mid;
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    cls = (*env)->GetObjectClass(env, activity);
     if (!cls) return -1;
     mid = (*env)->GetStaticMethodID(env, cls, "requestGameImport", "()V");
     if (!mid) {
@@ -193,9 +234,11 @@ static int gi_request(JNIEnv *env, jobject activity) {
 /* Block the SDL thread (not the UI thread) until the import finishes, fails,
  * is cancelled, or the timeout (ms) expires.  Returns the final state. */
 static int gi_wait(JNIEnv *env, jobject activity, int timeout_ms) {
-    jclass cls = (*env)->GetObjectClass(env, activity);
+    jclass cls;
     jmethodID mid;
     int waited = 0, st = GI_IDLE;
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    cls = (*env)->GetObjectClass(env, activity);
     if (!cls) return GI_FAILED;
     mid = (*env)->GetStaticMethodID(env, cls, "gameImportState", "()I");
     if (!mid) {
@@ -245,7 +288,7 @@ const char *mz_platform_game_exe(const char *arg) {
         fprintf(stderr, "[platform] no JNI env / activity\n");
         return NULL;
     }
-    mgr = AAssetManager_fromJava(env, activity);
+    mgr = asset_manager_for(env, activity);
 
     /* 2. developer fallback: assets/game embedded in the APK (never in a
      *    release build; handy when testing without the picker). */
