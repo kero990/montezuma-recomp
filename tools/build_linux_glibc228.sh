@@ -142,6 +142,14 @@ if [ "$ARCH" = arm64 ]; then
     cp -a /usr/include/SDL2 /usr/aarch64-linux-gnu/include/
     cp -a /usr/lib/aarch64-linux-gnu/libSDL2* /usr/aarch64-linux-gnu/lib/
     cp -a /usr/lib/aarch64-linux-gnu/libSDL2_ttf* /usr/aarch64-linux-gnu/lib/
+
+    echo "== cross probe: include search paths"
+    echo | aarch64-linux-gnu-gcc -E -v - 2>&1 | sed -n '/search starts here:/,/End of search list/p' || true
+    printf '#include <SDL2/SDL.h>\nint main(void){return SDL_Init(0);}\n' > /tmp/sdlprobe.c
+    if ! aarch64-linux-gnu-gcc -I/usr/include/SDL2 /tmp/sdlprobe.c -lSDL2 -o /tmp/sdlprobe; then
+        echo "WARNING: direct SDL2 cross probe failed" >&2
+    fi
+    rm -f /tmp/sdlprobe /tmp/sdlprobe.c
 fi
 
 # --- configure + build ------------------------------------------------------
@@ -156,7 +164,11 @@ CMAKE_ARGS=(
 if [ "$ARCH" = arm64 ]; then
     CMAKE_ARGS+=(-DCMAKE_TOOLCHAIN_FILE="$SRC/toolchains/aarch64.cmake")
 fi
-cmake "${CMAKE_ARGS[@]}"
+if ! cmake "${CMAKE_ARGS[@]}"; then
+    echo "== CMakeError.log ==" >&2
+    tail -n 120 "$BUILD/CMakeFiles/CMakeError.log" 2>/dev/null >&2 || true
+    exit 1
+fi
 cmake --build "$BUILD" -j"$JOBS"
 
 BIN="$BUILD/montezuma"
