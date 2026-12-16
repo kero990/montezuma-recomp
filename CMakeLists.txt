@@ -443,6 +443,12 @@ target_link_libraries(montezuma PRIVATE Threads::Threads)
 if(NOT APPLE)
     target_link_libraries(montezuma PRIVATE m)
 endif()
+# dlopen() lives in libdl before glibc 2.34 (merged into libc after that).
+# Without it the build only links on new distros and fails on the glibc 2.28
+# baseline (Debian 10) with "undefined reference to dlopen".
+if(NOT APPLE AND NOT ANDROID)
+    target_link_libraries(montezuma PRIVATE ${CMAKE_DL_LIBS})
+endif()
 
 # --- iOS: app bundle --------------------------------------------------------
 if(IOS)

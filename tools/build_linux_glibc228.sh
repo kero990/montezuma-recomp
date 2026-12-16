@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# =============================================================================
+# build_linux_glibc228.sh - build the Linux desktop port on Debian 10 (glibc 2.28)
+# =============================================================================
+# Run INSIDE a debian:10 (x86_64) container. The project is pure C (C17 + a few
+# GNU extensions), not C++, so Debian 10's gcc 8.3 compiles it unchanged.
+#
+# Produces a desktop tarball whose only hard runtime dependencies are
+#   glibc <= 2.28, libsdl2-2.0.so.0, libsdl2_ttf-2.0.so.0, libm
+# (+ libvulkan.so.1 loaded with dlopen() when the Vulkan backend is used).
+#
+# Usage (inside the container):
+#   build_linux_glibc228.sh --arch x64   [--src /work] [--out /out] [--jobs 2]
+#   build_linux_glibc228.sh --arch arm64 [--src /work] [--out /out] [--jobs 2]
+#
+#   x64    native build with gcc 8.3, libsdl2-dev 2.0.9, libsdl2-ttf-dev 2.0.15
+#   arm64  cross build with gcc-aarch64-linux-gnu 8.3 + the arm64 SDL2 debs
+#          from the Debian 10 archive extracted into /
+#
+# The apt repositories of buster are on archive.debian.org (deb.debian.org no
+# longer serves them, and the Release files carry an expired Valid-Until).
+# =============================================================================
+set -euo pipefail
+
+ARCH=""
+SRC=/work
+OUT=/out
+JOBS=2
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --arch)    ARCH="$2"; shift 2 ;;
+        --src)     SRC="$2"; shift 2 ;;
+        --out)     OUT="$2"; shift 2 ;;
+        --jobs|-j) JOBS="$2"; shift 2 ;;
+        -j[0-9]*)  JOBS="${1#-j}"; shift ;;
+        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+case "$ARCH" in
+    x64|x86_64) ARCH=x64; STAGE_ARCH=x86_64 ;;
+    arm64|aarch64) ARCH=arm64; STAGE_ARCH=arm64 ;;
+    *) echo "usage: $0 --arch x64|arm64 ..." >&2; exit 2 ;;
+esac
+
+DEBIAN_VER=$(cat /etc/debian_version 2>/dev/null || echo "?")
+case "$DEBIAN_VER" in
+    10.*|10) ;;
+    *) echo "ERROR: expected Debian 10 (glibc 2.28), found '${DEBIAN_VER}'." >&2
+       echo "Run this script in a debian:10 container." >&2
+       exit 1 ;;
+esac
+
+echo "== Debian ${DEBIAN_VER}, arch target ${ARCH}, jobs ${JOBS}"
+
+# --- apt: point buster at archive.debian.org --------------------------------
+rm -f /etc/apt/sources.list.d/*.list 2>/dev/null || true
+cat > /etc/apt/sources.list <<'EOF'
+deb [trusted=yes] http://archive.debian.org/debian buster main
+deb [trusted=yes] http://archive.debian.org/debian-security buster/updates main
+EOF
+cat > /etc/apt/apt.conf.d/99archive <<'EOF'
+Acquire::Check-Valid-Until "false";
+Acquire::Check-Date "false";
+Acquire::Retries "3";
+EOF
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+COMMON_PKGS="ca-certificates curl xz-utils build-essential pkg-config libsdl2-dev libsdl2-ttf-dev libvulkan-dev"
+if [ "$ARCH" = arm64 ]; then
+    apt-get install -y --no-install-recommends $COMMON_PKGS \
+        gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+else
+    apt-get install -y --no-install-recommends $COMMON_PKGS
+fi
+
+# --- CMake >= 3.20: buster ships 3.13, download a portable upstream build ---
+CMV=$(cmake --version 2>/dev/null | head -n 1 || true)
+if ! echo "$CMV" | grep -qE 'version (3\.(2[0-9]|[3-9][0-9])|[4-9]\.)'; then
+    echo "== installing CMake 3.25.3 (portable Linux x86_64 tarball, needs glibc 2.17)"
+    CM_URLS="https://github.com/Kitware/CMake/releases/download/v3.25.3/cmake-3.25.3-linux-x86_64.tar.gz
+https://cmake.org/files/v3.25/cmake-3.25.3-linux-x86_64.tar.gz"
+    ok=0
+    for url in $CM_URLS; do
+        echo "   try $url"
+        if curl -fL --retry 3 -o /tmp/cmake.tar.gz "$url"; then ok=1; break; fi
+        rm -f /tmp/cmake.tar.gz
+    done
+    [ "$ok" = 1 ] || { echo "ERROR: could not download CMake" >&2; exit 1; }
+    tar -xzf /tmp/cmake.tar.gz -C /opt
+    ln -sf /opt/cmake-3.25.3-linux-x86_64/bin/cmake /usr/local/bin/cmake
+fi
+cmake --version | head -n 1
+gcc --version | head -n 1
+if [ "$ARCH" = arm64 ]; then
+    aarch64-linux-gnu-gcc --version | head -n 1
+fi
+
+# --- arm64: arm64 SDL2 / SDL2_ttf from the Debian 10 archive ---------------
+if [ "$ARCH" = arm64 ]; then
+    echo "== extracting arm64 SDL2/SDL2_ttf debs (2.0.9 / 2.0.15)"
+    fetch_deb() {   # fetch_deb <pool-subdir> <filename>
+        local rel="$1" f="$2"
+        echo "   $f"
+        curl -fsSL --retry 3 -o "/tmp/$f" "http://archive.debian.org/debian/pool/main/${rel}/${f}"
+        dpkg-deb -x "/tmp/$f" /
+        rm -f "/tmp/$f"
+    }
+    fetch_deb libs/libsdl2      "libsdl2-2.0-0_2.0.9+dfsg1-1_arm64.deb"
+    fetch_deb libs/libsdl2      "libsdl2-dev_2.0.9+dfsg1-1_arm64.deb"
+    fetch_deb libs/libsdl2-ttf  "libsdl2-ttf-2.0-0_2.0.15+dfsg1-1_arm64.deb"
+    fetch_deb libs/libsdl2-ttf  "libsdl2-ttf-dev_2.0.15+dfsg1-1_arm64.deb"
+    fetch_deb f/freetype        "libfreetype6_2.9.1-3+deb10u3_arm64.deb"
+    fetch_deb f/freetype        "libfreetype6-dev_2.9.1-3+deb10u3_arm64.deb"
+    ls -l /usr/lib/aarch64-linux-gnu/libSDL2* /usr/lib/aarch64-linux-gnu/cmake/
+fi
+
+# --- configure + build ------------------------------------------------------
+BUILD="/build-linux-${ARCH}"
+rm -rf "$BUILD"
+CMAKE_ARGS=(
+    -S "$SRC" -B "$BUILD"
+    -DCMAKE_BUILD_TYPE=Release
+    -DMONTEZUMA_VK=ON
+    -DMZ_VK_INCLUDE=/usr/include
+)
+if [ "$ARCH" = arm64 ]; then
+    CMAKE_ARGS+=(-DCMAKE_TOOLCHAIN_FILE="$SRC/toolchains/aarch64.cmake")
+fi
+cmake "${CMAKE_ARGS[@]}"
+cmake --build "$BUILD" -j"$JOBS"
+
+BIN="$BUILD/montezuma"
+[ -x "$BIN" ] || { echo "ERROR: $BIN was not produced" >&2; exit 1; }
+
+# --- verify: ELF machine, glibc symbol ceiling, NEEDED libraries ------------
+echo "== $BIN"
+readelf -h "$BIN" | grep -E "Class:|Machine:|Type:"
+NEEDED=$(readelf -d "$BIN" | grep NEEDED || true)
+echo "$NEEDED"
+MAXGL=$(readelf -V "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)
+echo "max required glibc symbol version: ${MAXGL:-none}"
+if [ -n "$MAXGL" ] && [ "$(printf '%s\n%s\n' "$MAXGL" 2.28 | sort -V | tail -n 1)" != "2.28" ]; then
+    echo "ERROR: binary requires GLIBC_${MAXGL}, newer than the 2.28 baseline" >&2
+    exit 1
+fi
+
+# --- package ----------------------------------------------------------------
+TMP=$(mktemp -d)
+STAGE="$TMP/montezuma-linux-${STAGE_ARCH}"
+mkdir -p "$STAGE"
+cp "$BIN" "$STAGE/montezuma"
+cp "$SRC/tools/run-game-linux.sh" "$STAGE/run-game.sh"
+chmod +x "$STAGE/run-game.sh" "$STAGE/montezuma"
+mkdir -p "$OUT"
+TARBALL="$OUT/montezuma-linux-${STAGE_ARCH}.tar.gz"
+tar -czf "$TARBALL" -C "$TMP" "montezuma-linux-${STAGE_ARCH}"
+rm -rf "$TMP"
+echo "== wrote $TARBALL"
+ls -la "$TARBALL"

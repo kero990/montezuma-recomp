@@ -144,10 +144,10 @@ SDLActivity (Java, org.libsdl.app)
 | job | runner | 做什么 |
 |---|---|---|
 | `deps` | ubuntu-latest | 从 WebDAV 拉取 `gen.tar.gz` 并存入 Actions cache（命中则跳过） |
-| `linux` | ubuntu-latest | 恢复 cache；装 `libsdl2-dev` 等，`-DMONTEZUMA_VK=ON` 全量构建 + lavapipe 跑 `test_vk_offscreen`；打包 `montezuma-linux-x86_64.tar.gz`（`montezuma` + `run-game.sh`，不含游戏数据） |
+| `linux` | ubuntu-latest + `debian:10` 容器 | 矩阵 `x64` / `arm64`：恢复 cache；`tools/build_linux_glibc228.sh` 在 Debian 10（gcc 8.3、glibc 2.28）里构建，x64 原生、arm64 用 `gcc-aarch64-linux-gnu` 交叉（arm64 SDL2 2.0.9 / SDL2_ttf 2.0.15 取自 Debian 10 归档）；`-DMONTEZUMA_VK=ON`；x64 另在宿主 lavapipe 上跑 `test_vk_offscreen`；打包 `montezuma-linux-x86_64.tar.gz` / `montezuma-linux-arm64.tar.gz`（`montezuma` + `run-game.sh`，不含游戏数据），并校验二进制所需 glibc 符号版本 ≤ 2.28 |
 | `android` | ubuntu-latest | 恢复 cache；JDK 17 / SDK 34 / NDK r27c，编 `libmain.so` + `assembleDebug` APK（不含游戏数据） |
 | `ios` | macos-latest | 恢复 cache；`build_sdl_ios.sh` 编静态 SDL，MoltenVK 1.4.2 静态库，Xcode 无签名编 `montezuma.app`（不含游戏数据） |
-| `release` | ubuntu-latest | 仅 `v*` tag：汇总三平台产物，发公开 GitHub Release（APK / iOS zip / Linux tar.gz / `SHA256SUMS.txt`） |
+| `release` | ubuntu-latest | 仅 `v*` tag：汇总四平台产物，发公开 GitHub Release（APK / iOS zip / Linux x86_64 + arm64 tar.gz / `SHA256SUMS.txt`） |
 
 ### 不入库的输入：WebDAV + Actions cache
 
