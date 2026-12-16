@@ -194,6 +194,10 @@ toolchains/               可选的交叉编译工具链文件（非默认路径
 | `HLE_BOOT_PERMISSIVE=1` | 未实现导入变自报名字 stub（默认开） |
 | `HLE_KEEPALIVE=1` | 窗口关闭不退出（远程会话断开后还能回来） |
 
+Android 上所有 `stdout`/`stderr` 输出（包括崩溃回溯）会自动转发到 logcat，用
+`adb logcat -s montezuma` 就能看到；上面的环境变量在 Android 上需要在启动前设置
+（普通 release 安装无法设置，默认已开启 Vulkan 后端）。
+
 细节（设备光标的对应实现、BASS→SDL 混音、跨架构注意点）在 `docs/NOTES.md`。
 
 ## 声明

@@ -29,4 +29,9 @@
  * Returns NULL when the game data is not available. */
 const char *mz_platform_game_exe(const char *arg);
 
+/* Android: forward the process's stdout/stderr (all the desktop-oriented
+ * fprintf diagnostics and crash traces) to logcat under the "montezuma" tag,
+ * so `adb logcat -s montezuma` shows them.  No-op on desktop and iOS. */
+void mz_platform_log_init(void);
+
 #endif /* MZ_PLATFORM_H */

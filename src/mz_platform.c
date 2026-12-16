@@ -38,6 +38,8 @@ const char *mz_platform_game_exe(const char *arg) {
     return arg;
 }
 
+void mz_platform_log_init(void) {}
+
 #else
 
 static int mkdir_p(const char *path) {
@@ -101,6 +103,41 @@ static int find_exe_in(const char *dir, char *out, size_t outsz) {
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
 #include <android/log.h>
+#include <pthread.h>
+
+/* --- logcat bridge: native diagnostics are fprintf(stderr, ...) --------- */
+static int g_log_pipe[2] = { -1, -1 };
+
+static void *log_reader(void *arg) {
+    char buf[1024];
+    ssize_t n;
+    (void)arg;
+    while ((n = read(g_log_pipe[0], buf, sizeof buf - 1)) > 0) {
+        char *p, *nl;
+        buf[n] = 0;
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
+        p = buf;
+        while ((nl = strchr(p, '\n')) != NULL) {
+            *nl = 0;
+            __android_log_print(ANDROID_LOG_INFO, "montezuma", "%s", p);
+            p = nl + 1;
+        }
+        if (*p) __android_log_print(ANDROID_LOG_INFO, "montezuma", "%s", p);
+    }
+    return NULL;
+}
+
+void mz_platform_log_init(void) {
+    pthread_t th;
+    if (g_log_pipe[0] >= 0) return;
+    if (pipe(g_log_pipe) != 0) return;
+    dup2(g_log_pipe[1], 1);
+    dup2(g_log_pipe[1], 2);
+    close(g_log_pipe[1]);
+    g_log_pipe[1] = -1;
+    if (pthread_create(&th, NULL, log_reader, NULL) == 0)
+        pthread_detach(th);
+}
 
 /* GameImporter states, see platform/android/.../GameImporter.java */
 enum {
@@ -341,6 +378,8 @@ const char *mz_platform_game_exe(const char *arg) {
 
 #include <SDL2/SDL_filesystem.h>
 #include <SDL2/SDL_messagebox.h>
+
+void mz_platform_log_init(void) {}
 
 static int copy_tree(const char *src, const char *dst) {
     struct stat st;

@@ -99,6 +99,9 @@ void recomp_hit_probe(uint32_t id, uint32_t ctrl) {
 int main(int argc, char **argv) {
 #if !defined(__ANDROID__) && !defined(MZ_IOS)
     if (argc < 2) { usage(argv[0]); return 64; }
+#else
+    /* Android: make the fprintf(stderr, ...) diagnostics visible in logcat. */
+    mz_platform_log_init();
 #endif
 
     /* Mobile: the CPU rasteriser cannot drive a phone in real time, so the
@@ -170,7 +173,12 @@ int main(int argc, char **argv) {
         int want_window = !(wenv && (!*wenv || !strcmp(wenv, "0")));
         if (vd && (!strcmp(vd, "dummy") || !strcmp(vd, "offscreen") || !strcmp(vd, "headless")))
             want_window = 0;
-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+        /* Android defines __linux__ too, but has no DISPLAY/WAYLAND_DISPLAY:
+         * SDL_VIDEODRIVER=android always has a window (SDLActivity's surface).
+         * Without this exclusion the whole window/renderer setup was skipped
+         * on phones, the game ran headless and the screen stayed black while
+         * the music played.  iOS is not __linux__ and never hits this. */
+#if defined(__linux__) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__) && !defined(MZ_IOS)
         if (!vd && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY"))
             want_window = 0;                 /* nothing to open the window on */
 #endif
