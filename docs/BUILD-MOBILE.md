@@ -8,8 +8,8 @@
 
 | 平台 | 状态 | 说明 |
 |---|---|---|
-| Android arm64-v8a | **原生库已在本机（WSL1 + NDK r27c）完整编译链接出 `libmain.so`** | `platform/android/` 壳、清单、资源、`tools/build_*.sh` 已就绪；Gradle **只打包**（不调 NDK/CMake），需要 JDK 17 + Android SDK。本机没有，交给 GitHub Actions（见下文 CI 一节） |
-| iOS arm64 | 配置、入口与 `tools/build_sdl_ios.sh` 已写好，**未在 Mac 上验证** | GitHub Actions 的 `macos-14` job 负责首次真机构建（暂设为不卡主流程） |
+| Android arm64-v8a | **已跑通**：本机（WSL1 + NDK r27c）与 GitHub Actions 都编译链接出 `libmain.so`；Actions 上 Gradle 打出 debug APK（artifact `apk-debug`） | `platform/android/` 壳、清单、资源、`tools/build_*.sh` 已就绪；Gradle 只打包（不调 NDK/CMake） |
+| iOS arm64 | **已跑通**：GitHub Actions `macos-latest`（Xcode 26.6）编出无签名 `montezuma.app` 并打包（artifact `ios-app-unsigned`） | 需要 Mac + Xcode + iOS 版 SDL2 静态库 + MoltenVK；真机运行未验证 |
 | Linux 桌面 | 既有路径不变 | Android/iOS 的改动全部在 `#if ANDROID/APPLE/MZ_IOS` 或 `mz_platform.c` 末尾；CI 里用 lavapipe 跑 `test_vk_offscreen` |
 
 ## 代码层面已经做了的适配
@@ -125,7 +125,7 @@ SDLActivity (Java, org.libsdl.app)
 | `deps` | ubuntu-latest | 检查两个不入库的输入是否就绪；不就绪则跳过后面三个 job（不标红） |
 | `linux` | ubuntu-latest | 装 `libsdl2-dev` 等，`-DMONTEZUMA_VK=ON` 全量构建 + 用 Mesa lavapipe 跑 `test_vk_offscreen` |
 | `android` | ubuntu-latest | 装 JDK 17 / SDK 34 / NDK r27c，缓存 SDL 前缀，编 `libmain.so` + `assembleDebug` APK；产物 artifact：`libmain-android-arm64`、`apk-debug` |
-| `ios` | macos-14 | `build_sdl_ios.sh` 编静态 SDL，取 MoltenVK 1.4.2 静态库，Xcode 无签名编 `montezuma.app` 并附上 `game/`，产物：`ios-app-unsigned`（暂设 `continue-on-error`，Mac 上跑绿后去掉） |
+| `ios` | macos-latest | `build_sdl_ios.sh` 编静态 SDL，取 MoltenVK 1.4.2 静态库，Xcode 无签名编 `montezuma.app` 并附上 `game/`，产物：`ios-app-unsigned` |
 
 ### 两个不入库的输入怎么进 CI
 
@@ -146,7 +146,7 @@ gh release create deps gen.tar.gz game.tar.gz -R <owner>/<repo> --title "CI inpu
 触发：`workflow_dispatch`、推送到 `main`/`master`、PR。首次使用步骤：
 push 仓库 → 建 `deps` release → 在 Actions 页手动 Run workflow（或再 push 一次）。
 
-## iOS 构建（需 Mac，尚未验证）
+## iOS 构建（需 Mac，Actions 上已跑通）
 
 ```sh
 # 1. 在 macOS 上编 iOS 静态 SDL 栈 -> build/ios-deps/prefix
@@ -178,5 +178,6 @@ cmake --build build-ios --config Release -- \
 - `PlatformSDL.cmake` 在 `IOS` 下只找 `.a`，并把 `libSDL2main.a` 挂到 `SDL2::SDL2` 上。
 - `mz_vk.c` 的 `MZ_VK_LINKED` 分支用 `&vkGetInstanceProcAddr`，实例扩展包含
   `VK_EXT_metal_surface`；`SDL_Vulkan_CreateSurface` 在 iOS 上即 WS/UIView 表面。
-- 未验证项：MoltenVK 具体 API 版本与 `mz_vk_backend.c` 的着色器/管线特性要求、
-  SDL 静态库的 `SDL_MAIN_NEEDED`、Xcode 工程签名（团队/描述文件）。
+- 编译/打包已由 CI 验证（Xcode 26.6 / iOS SDK 26.5 / MoltenVK 1.4.2 静态库）。
+  未验证项：MoltenVK 运行期与 `mz_vk_backend.c` 的着色器/管线特性要求、真机上的
+  `SDL_MAIN_NEEDED` 启动、Xcode 签名（团队/描述文件）与真机运行。

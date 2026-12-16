@@ -153,9 +153,6 @@ jobs:
     if: needs.deps.outputs.ready == 'true'
     runs-on: macos-latest
     timeout-minutes: 90
-    # Not verified on a Mac yet: let the job report its result without
-    # turning the whole workflow red. Remove this once the iOS build is green.
-    continue-on-error: true
     env:
       MONTEZUMA_GH_MIRROR: ""
       IOS_MIN: "13.0"

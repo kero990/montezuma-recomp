@@ -155,8 +155,9 @@ toolchains/               可选的交叉编译工具链文件（非默认路径
 - 多纹理阶段（stage1+）未实现，仅 stage0 采样；少数特效可能因此缺失。
 - `d3res_Release` 未释放像素副本（长时间运行的内存占用会缓慢增长）。
 - 每帧一次 `GetProcAddress("DebugSetMute")` 失败会刷日志（无害）。
-- 运行期只在 Linux（X11/Wayland 经 SDL）实测过；macOS 未验证。移动端目前只做到
-  编译/打包（见 `docs/BUILD-MOBILE.md`），未在真机上跑过。
+- 运行期只在 Linux（X11/Wayland 经 SDL）实测过；macOS 未验证。移动端已在
+  GitHub Actions 上编出 debug APK 与无签名 iOS `.app`（见 `docs/BUILD-MOBILE.md`），
+  但未在真机上跑过。
 
 ## 诊断开关（排查问题先看这里）
 
