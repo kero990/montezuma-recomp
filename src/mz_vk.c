@@ -23,6 +23,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include "mz_vk.h"
+#include "mz_perf.h"
 
 #if defined(MZ_VK_LINKED)
 /* VK_NO_PROTOTYPES hides every entry point declaration.  In the linked mode
@@ -1539,6 +1540,9 @@ static int submit_wait(mz_vk_ctx_t *c, char *err, size_t errlen) {
         snprintf(err, errlen, "vkWaitForFences failed (%d)", (int)vr);
         return -1;
     }
+    /* One CPU<->GPU round trip per draw is the dominant cost of the current
+     * frame-batched API; count it so a change is measurable. */
+    if (mz_perf_enabled) mz_perf_count(MZ_PERF_SUBMITS, 1);
     return 0;
 }
 

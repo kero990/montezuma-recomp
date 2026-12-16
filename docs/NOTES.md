@@ -118,6 +118,8 @@ un4seen 确实有 Linux 版 BASS（`libbass.so`），但对这个移植没有帮
 | `MONTEZUMA_DUMP=frames.ppm` | 第 N 帧（`MONTEZUMA_DUMP_AT`）写成 PPM |
 | `MONTEZUMA_RECTTRACE` | 记录绘制的矩形，找"画面里哪个 quad 是指针"一类的线索 |
 | `HLE_PRESENTTRACE` | 每秒帧数、最长停顿 |
+| `MONTEZUMA_PERF` / `MONTEZUMA_PERF_EVERY` | 分阶段帧耗时与每帧 GPU 提交数（性能基线） |
+| `MONTEZUMA_VK_STATS` | Vulkan 后端的 shader/纹理缓存命中计数 |
 | `HLE_BOOT_PERMISSIVE=1` | 未实现导入变自报名字 stub（默认开） |
 | `HLE_KEEPALIVE=1` | 窗口关闭不退出（远程会话断开后还能回来） |
 

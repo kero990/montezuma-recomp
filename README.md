@@ -189,6 +189,8 @@ toolchains/               可选的交叉编译工具链文件（非默认路径
 | `HLE_MSGTRACE=1` | 窗口消息 |
 | `BASS_TRACE=1` / `BASS_DUMP=out.wav` | 音频加载/播放；把混音输出写成 wav（无声卡机器可用） |
 | `MONTEZUMA_DUMP=frames.ppm` | 把第 N 帧写成 PPM，机器上无显示器时验证"画了什么" |
+| `MONTEZUMA_PERF=1` | 每 120 帧输出分阶段耗时（提升代码 / 渲染后端 / CPU 光栅 / 呈现）、每帧三角形数与 GPU 提交次数；`MONTEZUMA_PERF_EVERY=N` 调周期 |
+| `MONTEZUMA_VK_STATS=1` | 每 120 帧输出 Vulkan 后端计数：GPU/CPU 回退、shader 状态缓存命中、纹理转换命中与实际转换次数 |
 | `HLE_BOOT_PERMISSIVE=1` | 未实现导入变自报名字 stub（默认开） |
 | `HLE_KEEPALIVE=1` | 窗口关闭不退出（远程会话断开后还能回来） |
 

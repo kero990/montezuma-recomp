@@ -243,6 +243,7 @@ set(MAIN_SOURCES
     "${CMAKE_SOURCE_DIR}/src/montezuma_jmp.c"
     "${CMAKE_SOURCE_DIR}/src/montezuma_patch.c"
     "${CMAKE_SOURCE_DIR}/src/crash_trace.c"
+    "${CMAKE_SOURCE_DIR}/src/mz_perf.c"
     "${CMAKE_SOURCE_DIR}/src/mz_vk_backend.c"
 )
 

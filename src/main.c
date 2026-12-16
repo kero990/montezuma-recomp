@@ -25,6 +25,7 @@
 #include "montezuma_jmp.h"
 #include "eh32.h"
 #include "mz_platform.h"
+#include "mz_perf.h"
 
 #if defined(__ANDROID__) || defined(MZ_IOS)
 /* Android: SDLActivity loads libmain.so and dlsym()s "SDL_main".  iOS: SDL
@@ -108,6 +109,8 @@ int main(int argc, char **argv) {
     if (!getenv("MONTEZUMA_RENDER_BACKEND") && !getenv("MONTEZUMA_GL"))
         setenv("MONTEZUMA_RENDER_BACKEND", "vk", 0);
 #endif
+
+    mz_perf_init();
 
     /* Register every Win32 shim, then the D3D8 layer. Order matters: d3d8
      * overwrites the pseudo-module so GetProcAddress("Direct3DCreate8") works. */

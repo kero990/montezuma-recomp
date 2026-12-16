@@ -62,13 +62,36 @@ typedef struct {
     uint8_t *blob;                 /* owns the cache bytes */
     vk_cache_ent_t *cache;
     uint32_t ncache;
+    uint32_t *hash;                /* open-addressing index into cache */
+    uint32_t hash_mask;
     uint8_t *rgba;
     size_t rgba_cap;
     uint8_t *texbuf;
     size_t texbuf_cap;
+    /* Content cache for the converted RGBA8 texture (r23).  The guest writes
+     * directly into its surface, so validity is proven by memcmp()ing the
+     * original bytes; an unchanged surface skips both the format conversion
+     * and the whole-texture memcmp/memcpy in tex_key_for(). */
+    uint8_t *texsrc;
+    size_t texsrc_cap, texsrc_len;
+    uint32_t texsrc_pixel_va, texsrc_w, texsrc_h, texsrc_pitch, texsrc_fmt;
+    uint64_t texsrc_key;
+    int tex_valid;
+    /* Last generated shader programs: consecutive triangles nearly always
+     * share the entire render state, so the SM2 generator can be skipped. */
+    int sg_valid;
+    mz_draw_state_t sg_st;
+    float sg_mvp[16];
+    uint32_t sg_w, sg_h;
+    int32_t sg_vp_x, sg_vp_y;
+    uint64_t sg_key;
+    mz_sg_layout_t sg_L;
+    mz_sg_programs_t sg_P;
     int frame_active;
     uint32_t frame_w, frame_h;
     uint64_t gpu_draws, cpu_fallback, cache_miss, probe_draws, gen_failures;
+    /* r23 optimisation counters, printed with MONTEZUMA_VK_STATS=1 */
+    uint64_t tex_hit, tex_conv, sg_hit, sg_gen;
     /* swapchain presentation (optional) */
     int present_tried, present_ok;
     uint32_t pres_w, pres_h;
@@ -114,6 +137,24 @@ static int build_shaders(const mz_draw_cmd_t *cmd, uint32_t w, uint32_t h,
     uint8_t set[MZ_RS_MAX];
     mz_sg_state_t sg;
 
+    /* State cache (r23): a frame typically emits hundreds of triangles with
+     * an identical render-state snapshot and matrix.  Generating the SM2 pair
+     * for every one of them was pure overhead -- the SPIR-V lookup below is
+     * keyed by exactly these inputs plus the FVF/layout.  mz_draw_state_t has
+     * no uninitialised padding here: draw_tri() memsets the whole command and
+     * then assigns every field, so a memcmp is a valid equality test. */
+    if (g.sg_valid &&
+        g.sg_w == w && g.sg_h == h &&
+        g.sg_vp_x == cmd->vp_x && g.sg_vp_y == cmd->vp_y &&
+        memcmp(&g.sg_st, &cmd->st, sizeof cmd->st) == 0 &&
+        memcmp(g.sg_mvp, cmd->mvp, sizeof cmd->mvp) == 0) {
+        memcpy(L, &g.sg_L, sizeof *L);
+        memcpy(P, &g.sg_P, sizeof *P);
+        *key = g.sg_key;
+        if (g.stats_on) ++g.sg_hit;
+        return 0;
+    }
+
     memset(rs, 0, sizeof rs);
     memset(set, 0, sizeof set);
     memset(tss, 0, sizeof tss);
@@ -144,6 +185,16 @@ static int build_shaders(const mz_draw_cmd_t *cmd, uint32_t w, uint32_t h,
     if (!mz_sg_fvf_layout(cmd->st.fvf, L, why)) return -1;
     if (!mz_sg_fixed_programs(L, &sg, w, h, P, why)) return -1;
     *key = mz_sg_program_key(P->vs, P->vs_len, P->ps, P->ps_len);
+
+    if (g.stats_on) ++g.sg_gen;
+    g.sg_valid = 1;
+    memcpy(&g.sg_st, &cmd->st, sizeof cmd->st);
+    memcpy(g.sg_mvp, cmd->mvp, sizeof cmd->mvp);
+    g.sg_w = w; g.sg_h = h;
+    g.sg_vp_x = cmd->vp_x; g.sg_vp_y = cmd->vp_y;
+    g.sg_key = *key;
+    memcpy(&g.sg_L, L, sizeof *L);
+    memcpy(&g.sg_P, P, sizeof *P);
     return 0;
 }
 
@@ -219,10 +270,48 @@ static void dump_one(uint64_t key, const mz_sg_programs_t *P,
 /* ------------------------------------------------------------------ */
 
 #ifdef MZ_WITH_VK
+/* SplitMix64 finaliser: cheap, good enough for an open-addressing index. */
+static uint64_t mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static void cache_index_build(void) {
+    uint32_t cap = 1, i;
+    if (g.hash) { free(g.hash); g.hash = NULL; }
+    g.hash_mask = 0;
+    if (!g.ncache) return;
+    while (cap < g.ncache * 2u) cap <<= 1;
+    g.hash = (uint32_t *)calloc(cap, sizeof *g.hash);
+    if (!g.hash) return;    /* allocation failure: linear fallback below */
+    g.hash_mask = cap - 1;
+    for (i = 0; i < g.ncache; ++i) {
+        uint32_t j = (uint32_t)mix64(g.cache[i].key) & g.hash_mask;
+        while (g.hash[j]) j = (j + 1) & g.hash_mask;
+        g.hash[j] = i + 1;  /* 0 means empty */
+    }
+}
+
+/* Called once per triangle.  The linear scan over every cached shader pair
+ * was O(cache size) on the hottest path; an open-addressed index makes it
+ * O(1).  Keys are unique (one entry per generated program). */
 static const vk_cache_ent_t *cache_find(uint64_t key) {
-    uint32_t i;
-    for (i = 0; i < g.ncache; ++i)
-        if (g.cache[i].key == key) return &g.cache[i];
+    uint32_t j;
+    if (g.hash) {
+        j = (uint32_t)mix64(key) & g.hash_mask;
+        while (g.hash[j]) {
+            uint32_t i = g.hash[j] - 1;
+            if (g.cache[i].key == key) return &g.cache[i];
+            j = (j + 1) & g.hash_mask;
+        }
+        return NULL;
+    }
+    for (j = 0; j < g.ncache; ++j)
+        if (g.cache[j].key == key) return &g.cache[j];
     return NULL;
 }
 
@@ -238,6 +327,12 @@ static void cache_parse(const uint8_t *b, size_t n, int owned) {
     count = rd32(b + 8);
     if (count > 65536) return;
 
+    /* cache_parse may be retried (external file -> embedded table). */
+    if (g.hash) { free(g.hash); g.hash = NULL; }
+    g.hash_mask = 0;
+    if (g.cache) { free(g.cache); g.cache = NULL; }
+    if (g.blob) { free(g.blob); g.blob = NULL; }
+    g.ncache = 0;
     g.cache = (vk_cache_ent_t *)calloc(count ? count : 1, sizeof *g.cache);
     if (!g.cache) return;
     p = b + 12;
@@ -257,6 +352,7 @@ static void cache_parse(const uint8_t *b, size_t n, int owned) {
         p += vl + pl;
     }
     g.blob = owned ? (uint8_t *)b : NULL;
+    cache_index_build();
 }
 
 /* 1 when an external cache at `path` was loaded.  Returns 0 on any failure so
@@ -277,6 +373,8 @@ static int cache_try_file(const char *path) {
     fclose(f);
     cache_parse(b, (size_t)n, 1);
     if (!g.ncache) {
+        if (g.hash) { free(g.hash); g.hash = NULL; }
+        g.hash_mask = 0;
         free(b);
         if (g.cache) { free(g.cache); g.cache = NULL; }
         g.blob = NULL;
@@ -313,41 +411,85 @@ static void cache_load(void) {
  * fallback.  Unsupported formats used to become a white 1x1 block in the GPU
  * path even though the CPU raster decoded them -- masks (L8/A8) and the
  * non-RGB565 16-bit formats were the visible casualties. */
+static uint64_t tex_key_for(const uint8_t *tex, uint32_t w, uint32_t h);
+
+/* Resolve the bound surface to top-down RGBA8 *and* its upload key.
+ *
+ * Before r23 every triangle re-converted the whole surface and ran
+ * tex_key_for() (a whole-image memcmp + memcpy) even when the guest had not
+ * touched a single texel.  We now keep a copy of the original guest bytes and
+ * prove they are unchanged with one memcmp; only a real change re-converts and
+ * re-keys.  Dynamic surfaces (render targets, animated textures) still update
+ * on every frame because their bytes differ. */
 static const uint8_t *texture_rgba(const mz_draw_cmd_t *cmd,
-                                   uint32_t *w, uint32_t *h) {
+                                   uint32_t *w, uint32_t *h,
+                                   uint64_t *out_key) {
     static const uint8_t white[4] = { 255, 255, 255, 255 };
     const mz_tex_entry_t *e = cmd->st.texture ? mz_tex_find(cmd->st.texture) : NULL;
     uint32_t fmt;
-    size_t need;
+    size_t need, srcn;
     const uint8_t *src;
-    if (!e || !e->w || !e->h || !e->pixel_va) {
-        *w = *h = 1;
-        return white;
-    }
+
+    *out_key = 0;
+    if (!e || !e->w || !e->h || !e->pixel_va) goto white_fallback;
     fmt = e->fmt;
     /* D3DFMT_UNKNOWN with a 32-bit surface: the shim's CPU path treats it as
      * A8R8G8B8 (raw DWORD passthrough).  Keep that fallback. */
     if (fmt == MZ_FMT_UNKNOWN && e->bpp == 4) fmt = MZ_FMT_A8R8G8B8;
-    if (mz_tex_fmt_bpp(fmt) == 0) {
-        *w = *h = 1;
-        return white;
+    if (mz_tex_fmt_bpp(fmt) == 0) goto white_fallback;
+    src = (const uint8_t *)hle_ptr(e->pixel_va);
+    if (!src) goto white_fallback;
+    srcn = (size_t)e->pitch * e->h;
+
+    if (g.tex_valid && e->pitch && srcn == g.texsrc_len &&
+        g.texsrc_pixel_va == e->pixel_va && g.texsrc_fmt == fmt &&
+        g.texsrc_w == e->w && g.texsrc_h == e->h && g.texsrc_pitch == e->pitch &&
+        memcmp(g.texsrc, src, srcn) == 0) {
+        *w = e->w;
+        *h = e->h;
+        *out_key = g.texsrc_key;
+        if (g.stats_on) ++g.tex_hit;
+        return g.texbuf;
     }
+
     need = (size_t)e->w * e->h * 4;
     if (need > g.texbuf_cap) {
         uint8_t *n = (uint8_t *)realloc(g.texbuf, need);
-        if (!n) { *w = *h = 1; return white; }
+        if (!n) goto white_fallback;
         g.texbuf = n;
         g.texbuf_cap = need;
     }
-    src = (const uint8_t *)hle_ptr(e->pixel_va);
-    if (!src || !mz_tex_fmt_surface(fmt, src, e->pitch,
-                                    g.texbuf, e->w, e->h)) {
-        *w = *h = 1;
-        return white;
-    }
+    if (!mz_tex_fmt_surface(fmt, src, e->pitch, g.texbuf, e->w, e->h))
+        goto white_fallback;
     *w = e->w;
     *h = e->h;
+    *out_key = tex_key_for(g.texbuf, e->w, e->h);
+    if (g.stats_on) ++g.tex_conv;
+
+    /* Remember the source bytes (including row padding) for the fast path. */
+    g.tex_valid = 0;
+    if (e->pitch && srcn <= (size_t)64u * 1024u * 1024u) {
+        if (srcn > g.texsrc_cap) {
+            uint8_t *p = (uint8_t *)realloc(g.texsrc, srcn);
+            if (p) { g.texsrc = p; g.texsrc_cap = srcn; }
+        }
+        if (g.texsrc && srcn <= g.texsrc_cap) {
+            memcpy(g.texsrc, src, srcn);
+            g.texsrc_len = srcn;
+            g.texsrc_pixel_va = e->pixel_va;
+            g.texsrc_fmt = fmt;
+            g.texsrc_w = e->w; g.texsrc_h = e->h;
+            g.texsrc_pitch = e->pitch;
+            g.texsrc_key = *out_key;
+            g.tex_valid = 1;
+        }
+    }
     return g.texbuf;
+
+white_fallback:
+    g.tex_valid = 0;
+    *w = *h = 1;
+    return white;
 }
 
 /* Content key for the texture upload dedup (r22).  mz_vk skips the staging
@@ -605,6 +747,7 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
         uint32_t stride;
         const uint8_t *tex;
         uint32_t tw, th;
+        uint64_t tkey;
         uint8_t vsc[MZ_VK_VSC_SIZE], vsp[MZ_VK_VSP_SIZE];
         uint8_t psc[MZ_VK_PSC_SIZE], psp[MZ_VK_PSP_SIZE];
         mz_vk_draw_t d;
@@ -645,7 +788,7 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
             mz_render_cpu_draw(cmd);
             return;
         }
-        tex = texture_rgba(cmd, &tw, &th);
+        tex = texture_rgba(cmd, &tw, &th, &tkey);
         fill_constants(cmd, &P, &L, g.frame_w, g.frame_h, vsc, vsp, psc, psp);
         memset(&pipe, 0, sizeof pipe);
         if (cmd->st.alphablend) {
@@ -660,7 +803,7 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
         d.vs_const = vsc; d.vs_param = vsp;
         d.ps_const = psc; d.ps_param = psp;
         d.tex_rgba = tex; d.tex_w = tw; d.tex_h = th;
-        d.tex_key = tex_key_for(tex, tw, th);
+        d.tex_key = tkey;
         d.verts = verts; d.vert_count = 3; d.vert_stride = stride;
         d.layout = &L;
         d.clear = 0;
@@ -731,11 +874,14 @@ static void vk_frame(void *ctx, uint32_t frame_no) {
 #ifdef MZ_WITH_VK
         mz_vk_stats_t st;
         mz_vk_get_stats(&st);
-        fprintf(stderr, "[vk] frame=%u gpu=%llu cpu=%llu miss=%llu shaders=%u present=%llu texup=%u\n",
+        fprintf(stderr, "[vk] frame=%u gpu=%llu cpu=%llu miss=%llu shaders=%u present=%llu "
+                        "texup=%u texhit=%llu texconv=%llu sghit=%llu sggen=%llu\n",
                 frame_no, (unsigned long long)g.gpu_draws,
                 (unsigned long long)g.cpu_fallback,
                 (unsigned long long)g.cache_miss, g.ncache,
-                (unsigned long long)g.presents, st.tex_uploads);
+                (unsigned long long)g.presents, st.tex_uploads,
+                (unsigned long long)g.tex_hit, (unsigned long long)g.tex_conv,
+                (unsigned long long)g.sg_hit, (unsigned long long)g.sg_gen);
 #else
         fprintf(stderr, "[vk] frame=%u gpu=%llu cpu=%llu miss=%llu shaders=%u present=%llu\n",
                 frame_no, (unsigned long long)g.gpu_draws,

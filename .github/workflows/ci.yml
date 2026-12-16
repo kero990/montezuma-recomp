@@ -125,8 +125,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libvulkan-dev mesa-vulkan-drivers glslang-tools
-          cc -std=c11 -O2 -Isrc test_vk_offscreen.c src/mz_vk.c src/mz_sm2dec.c \
-             src/mz_sm2glsl.c src/mz_shadergen.c -ldl -o test_vk_offscreen
+          cc -std=c11 -O2 -Isrc test_vk_offscreen.c src/mz_vk.c src/mz_perf.c \
+             src/mz_sm2dec.c src/mz_sm2glsl.c src/mz_shadergen.c \
+             -ldl -o test_vk_offscreen
           GL=$(command -v glslang || command -v glslangValidator)
           echo "glslang: $GL"
           MZ_GLSLANG="$GL" timeout 120 ./test_vk_offscreen

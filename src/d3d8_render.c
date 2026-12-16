@@ -7,6 +7,7 @@
  * changes in existing builds.
  */
 #include "d3d8_render.h"
+#include "mz_perf.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -52,12 +53,19 @@ const mz_render_backend_t *mz_render_active(void) { return g_reg.be; }
 void mz_render_submit(const mz_draw_cmd_t *cmd) {
     if (!cmd) return;
     g_reg.n_submit++;
+    if (mz_perf_enabled) mz_perf_count(MZ_PERF_DRAWS, 1);
     if (g_reg.be && g_reg.be->draw) {
         g_reg.n_backend++;
-        g_reg.be->draw(g_reg.be->ctx, cmd);
-    } else if (g_reg.cpu_draw) {
+        if (mz_perf_enabled) {
+            uint64_t t0 = mz_perf_now();
+            g_reg.be->draw(g_reg.be->ctx, cmd);
+            mz_perf_add(MZ_PERF_BACKEND, mz_perf_now() - t0);
+        } else {
+            g_reg.be->draw(g_reg.be->ctx, cmd);
+        }
+    } else {
         g_reg.n_cpu++;
-        g_reg.cpu_draw(g_reg.cpu_ctx, cmd);
+        mz_render_cpu_draw(cmd);
     }
 }
 
@@ -79,5 +87,12 @@ void mz_render_stats(uint64_t *submitted, uint64_t *cpu, uint64_t *backend) {
 }
 
 void mz_render_cpu_draw(const mz_draw_cmd_t *cmd) {
-    if (g_reg.cpu_draw) g_reg.cpu_draw(g_reg.cpu_ctx, cmd);
+    if (!g_reg.cpu_draw) return;
+    if (mz_perf_enabled) {
+        uint64_t t0 = mz_perf_now();
+        g_reg.cpu_draw(g_reg.cpu_ctx, cmd);
+        mz_perf_add(MZ_PERF_CPU, mz_perf_now() - t0);
+    } else {
+        g_reg.cpu_draw(g_reg.cpu_ctx, cmd);
+    }
 }

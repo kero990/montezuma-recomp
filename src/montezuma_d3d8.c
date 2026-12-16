@@ -32,6 +32,7 @@
 #include "recomp_types.h"
 #include "d3d8_render.h"
 #include "mz_trace.h"
+#include "mz_perf.h"
 #include "mz_tex_handle.h"
 #include "mz_vk_backend.h"
 
@@ -582,6 +583,7 @@ static void dstat_add(uint32_t tex, uint32_t tris) {
 static void publish_frame(void) {
     static uint32_t nframe;
     nframe++;
+    mz_perf_frame(nframe);
     mz_render_frame(nframe);
     {   /* MONTEZUMA_RENDER_STATS=1 dumps abstraction counters each frame. */
         static int stats_on = -1;
@@ -651,8 +653,15 @@ static void publish_frame(void) {
     }
     /* screen.c presents the window surface via SDL_RenderCopy -> GPU/OpenGL.
      * hle_gdi_window_surface takes guest-memory pixels directly. */
-    if (!mz_render_present())
-        hle_gdi_window_surface((uint8_t *)hle_ptr(g_fb_va), g_fb_w, g_fb_h, g_fb_pitch, 32);
+    if (mz_perf_enabled) {
+        uint64_t t0 = mz_perf_now();
+        if (!mz_render_present())
+            hle_gdi_window_surface((uint8_t *)hle_ptr(g_fb_va), g_fb_w, g_fb_h, g_fb_pitch, 32);
+        mz_perf_add(MZ_PERF_PRESENT, mz_perf_now() - t0);
+    } else {
+        if (!mz_render_present())
+            hle_gdi_window_surface((uint8_t *)hle_ptr(g_fb_va), g_fb_w, g_fb_h, g_fb_pitch, 32);
+    }
     /* The device's cursor is not part of the back buffer: it *is* the pointer.
      * screen.c turns this bitmap into an SDL cursor, the window system draws it,
      * and the mouse carries it -- D3D8's own arrangement, so no position is
