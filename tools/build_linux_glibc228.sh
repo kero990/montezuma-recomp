@@ -134,6 +134,14 @@ if [ "$ARCH" = arm64 ]; then
     fetch_deb f/freetype        "libfreetype6_2.9.1-3+deb10u3_arm64.deb"
     fetch_deb f/freetype        "libfreetype6-dev_2.9.1-3+deb10u3_arm64.deb"
     ls -l /usr/lib/aarch64-linux-gnu/libSDL2* /usr/lib/aarch64-linux-gnu/cmake/
+    # The cross gcc searches its own sysroot (/usr/aarch64-linux-gnu/include and
+    # .../lib), not the multiarch dirs where the arm64 debs install. Mirror the
+    # SDL headers and libraries into the cross sysroot so both the
+    # check_c_source_compiles probe and the real link find them.
+    mkdir -p /usr/aarch64-linux-gnu/include /usr/aarch64-linux-gnu/lib
+    cp -a /usr/include/SDL2 /usr/aarch64-linux-gnu/include/
+    cp -a /usr/lib/aarch64-linux-gnu/libSDL2* /usr/aarch64-linux-gnu/lib/
+    cp -a /usr/lib/aarch64-linux-gnu/libSDL2_ttf* /usr/aarch64-linux-gnu/lib/
 fi
 
 # --- configure + build ------------------------------------------------------
