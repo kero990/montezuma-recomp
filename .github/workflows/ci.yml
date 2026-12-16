@@ -67,11 +67,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Restore generated sources
+        id: cache
         uses: actions/cache/restore@v4
         with:
           path: src/game/recomp/gen
           key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
-          fail-on-cache-miss: true
+      - name: Fetch generated sources (WebDAV) if cache missed
+        # cache saves are not visible to other jobs instantly; fall back to
+        # WebDAV when this job starts before the cache entry propagates.
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
+          WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
+        run: bash tools/ci_deps.sh
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -114,14 +123,21 @@ jobs:
       NDK_DIR: ${{ github.workspace }}/android-ndk-r27c
     steps:
       - uses: actions/checkout@v4
-      - name: Restore game data + generated sources
+      - name: Restore generated sources
+        id: cache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            assets
-            src/game/recomp/gen
+          path: src/game/recomp/gen
           key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
-          fail-on-cache-miss: true
+      - name: Fetch generated sources (WebDAV) if cache missed
+        # cache saves are not visible to other jobs instantly; fall back to
+        # WebDAV when this job starts before the cache entry propagates.
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
+          WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
+        run: bash tools/ci_deps.sh
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -187,14 +203,21 @@ jobs:
       IOS_MIN: "13.0"
     steps:
       - uses: actions/checkout@v4
-      - name: Restore game data + generated sources
+      - name: Restore generated sources
+        id: cache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            assets
-            src/game/recomp/gen
+          path: src/game/recomp/gen
           key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
-          fail-on-cache-miss: true
+      - name: Fetch generated sources (WebDAV) if cache missed
+        # cache saves are not visible to other jobs instantly; fall back to
+        # WebDAV when this job starts before the cache entry propagates.
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
+          WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
+        run: bash tools/ci_deps.sh
       - name: Show Xcode version
         run: xcodebuild -version
       - name: Build SDL stack for iOS
