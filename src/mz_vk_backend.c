@@ -1,0 +1,792 @@
+/*
+ * mz_vk_backend.c - D3D8 shim adapter for the Vulkan 1.0 backend.
+ *
+ * See mz_vk_backend.h.  This file is always compiled (both modes use only the
+ * existing host-side shader modules); the actual Vulkan calls are behind
+ * MZ_WITH_VK, which CMake defines only for -DMONTEZUMA_VK=ON.
+ *
+ * Game-independent: every input arrives as mz_draw_cmd_t, and guest pixels are
+ * reached only through mz_tex_handle / mz_render_fb, never as raw pointers
+ * passed down from the lifted code.
+ */
+#include "mz_vk_backend.h"
+
+#include "d3d8_render.h"
+#include "d3d8_rs_map.h"
+#include "mz_shadergen.h"
+#include "mz_sm2dec.h"
+#include "mz_sm2glsl.h"
+#include "mz_tex_fmt.h"
+#include "mz_tex_handle.h"
+#include "mz_vk.h"          /* ABI sizes + draw description; no Vulkan headers */
+#include "win32hle.h"
+
+#ifdef MZ_WITH_VK
+#include <SDL2/SDL.h>
+#include <SDL_vulkan.h>
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#define MZ_MKDIR _mkdir
+#else
+#include <sys/stat.h>
+#define MZ_MKDIR(d) mkdir((d), 0755)
+#endif
+
+#define MODE_OFF   0
+#define MODE_PROBE 1
+#define MODE_GPU   2
+
+typedef struct {
+    uint64_t key;
+    const uint8_t *vs;
+    uint32_t vs_len;
+    const uint8_t *ps;
+    uint32_t ps_len;
+} vk_cache_ent_t;
+
+typedef struct {
+    int mode;
+    int stats_on;
+
+    /* probe mode */
+    char dir[512];
+    uint64_t seen[8192];
+    uint32_t nseen;
+
+    /* gpu mode */
+    uint8_t *blob;                 /* owns the cache bytes */
+    vk_cache_ent_t *cache;
+    uint32_t ncache;
+    uint8_t *rgba;
+    size_t rgba_cap;
+    uint8_t *texbuf;
+    size_t texbuf_cap;
+    int frame_active;
+    uint32_t frame_w, frame_h;
+    uint64_t gpu_draws, cpu_fallback, cache_miss, probe_draws, gen_failures;
+    /* swapchain presentation (optional) */
+    int present_tried, present_ok;
+    uint32_t pres_w, pres_h;
+    uint64_t presents;
+    /* last converted texture, for content-keyed upload dedup (r22) */
+    uint8_t *lastex;
+    size_t lastex_cap;
+    uint32_t lastex_w, lastex_h;
+    uint64_t lastex_key, texkey_next;
+} vk_be_t;
+
+static vk_be_t g;
+
+#ifdef MZ_WITH_VK
+/* Built-in SPIR-V cache (src/mz_vk_embed.c, generated from vk_shaders.bin by
+ * tools/embed_vk_cache.py).  Used when no external cache is readable so the
+ * `vk` backend does not depend on glslang at run time. */
+extern const uint8_t mz_vk_embed_blob[];
+extern const unsigned mz_vk_embed_blob_len;
+
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd64(const uint8_t *p) {
+    return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
+}
+static void put_f32(uint8_t *p, float v) { memcpy(p, &v, 4); }
+#endif
+
+int mz_vk_backend_active(void) { return g.mode != MODE_OFF; }
+
+/* ------------------------------------------------------------------ */
+/* State snapshot -> generated SM2 programs                             */
+/* ------------------------------------------------------------------ */
+
+static int build_shaders(const mz_draw_cmd_t *cmd, uint32_t w, uint32_t h,
+                         mz_sg_layout_t *L, mz_sg_programs_t *P,
+                         uint64_t *key, const char **why) {
+    uint32_t rs[MZ_RS_MAX], tss[MZ_TSS_STAGES][MZ_TSS_MAX];
+    uint32_t samp[MZ_SAMP_STAGES][MZ_SAMP_MAX];
+    uint8_t set[MZ_RS_MAX];
+    mz_sg_state_t sg;
+
+    memset(rs, 0, sizeof rs);
+    memset(set, 0, sizeof set);
+    memset(tss, 0, sizeof tss);
+    memset(samp, 0, sizeof samp);
+    mz_rs_emit(&cmd->st, rs, set, tss, samp);
+
+    memset(&sg, 0, sizeof sg);
+    memcpy(sg.rs, rs, sizeof sg.rs);
+    memcpy(sg.tss, tss, sizeof sg.tss);
+    sg.sampler_tex[0] = cmd->st.texture ? 1u : 0u;
+    sg.viewport[0] = (uint32_t)cmd->vp_x;
+    sg.viewport[1] = (uint32_t)cmd->vp_y;
+    sg.viewport[2] = w;
+    sg.viewport[3] = h;
+    sg.viewport_set = 1;
+    /* The shim hands us world*view*projection already combined (row-major).
+     * fixed_programs() multiplies world*view*projection for the non-RHW path;
+     * keeping world and view at identity lets it use our matrix verbatim. */
+    if (!(cmd->st.fvf & 0x4u)) {
+        sg.transform[24][0] = sg.transform[24][5] =
+        sg.transform[24][10] = sg.transform[24][15] = 1.0f;
+        sg.transform[2][0] = sg.transform[2][5] =
+        sg.transform[2][10] = sg.transform[2][15] = 1.0f;
+        memcpy(sg.transform[3], cmd->mvp, sizeof cmd->mvp);
+    }
+
+    *why = NULL;
+    if (!mz_sg_fvf_layout(cmd->st.fvf, L, why)) return -1;
+    if (!mz_sg_fixed_programs(L, &sg, w, h, P, why)) return -1;
+    *key = mz_sg_program_key(P->vs, P->vs_len, P->ps, P->ps_len);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Probe mode: dump GLSL + SM2 manifest, keep the picture on the CPU     */
+/* ------------------------------------------------------------------ */
+
+static int seen_before(uint64_t key, int add) {
+    uint32_t i;
+    for (i = 0; i < g.nseen; ++i) if (g.seen[i] == key) return 1;
+    if (add && g.nseen < sizeof g.seen / sizeof g.seen[0]) g.seen[g.nseen++] = key;
+    return 0;
+}
+
+static void dump_one(uint64_t key, const mz_sg_programs_t *P,
+                     const mz_draw_cmd_t *cmd) {
+    mz_sm2_program_t vp, pp;
+    mz_sb_t vs, ps;
+    char path[768], line[2300];
+    FILE *f;
+    const char *why = NULL;
+    uint32_t i;
+    size_t n = 0;
+    static const char hexd[] = "0123456789abcdef";
+
+    if (!mz_sm2_decode(P->vs, P->vs_len, &vp)) {
+        fprintf(stderr, "[vk] probe: VS decode failed (key=%016llx)\n", (unsigned long long)key);
+        return;
+    }
+    if (!mz_sm2_decode(P->ps, P->ps_len, &pp)) {
+        fprintf(stderr, "[vk] probe: PS decode failed (key=%016llx)\n", (unsigned long long)key);
+        return;
+    }
+    mz_sb_init(&vs);
+    mz_sb_init(&ps);
+    if (!mz_sm2_vertex_glsl(&vp, &vs, &why) ||
+        !mz_sm2_pixel_glsl(&pp, NULL, &ps, &why)) {
+        fprintf(stderr, "[vk] probe: GLSL failed (key=%016llx): %s\n",
+                (unsigned long long)key, why ? why : "?");
+        mz_sb_free(&vs); mz_sb_free(&ps);
+        return;
+    }
+
+    snprintf(path, sizeof path, "%s/%016llx.vert", g.dir, (unsigned long long)key);
+    f = fopen(path, "wb");
+    if (f) { fwrite(vs.data, 1, vs.len, f); fclose(f); }
+    snprintf(path, sizeof path, "%s/%016llx.frag", g.dir, (unsigned long long)key);
+    f = fopen(path, "wb");
+    if (f) { fwrite(ps.data, 1, ps.len, f); fclose(f); }
+
+    /* key VS_SM2_HEX PS_SM2_HEX fvf=... */
+    n += (size_t)snprintf(line + n, sizeof line - n, "%016llx ", (unsigned long long)key);
+    for (i = 0; i < P->vs_len && n + 2 < sizeof line; ++i) {
+        line[n++] = hexd[P->vs[i] >> 4];
+        line[n++] = hexd[P->vs[i] & 15];
+    }
+    n += (size_t)snprintf(line + n, sizeof line - n, " ");
+    for (i = 0; i < P->ps_len && n + 2 < sizeof line; ++i) {
+        line[n++] = hexd[P->ps[i] >> 4];
+        line[n++] = hexd[P->ps[i] & 15];
+    }
+    snprintf(line + n, sizeof line - n, " fvf=%08x\n", cmd->st.fvf);
+    snprintf(path, sizeof path, "%s/manifest.txt", g.dir);
+    f = fopen(path, "a");
+    if (f) { fwrite(line, 1, strlen(line), f); fclose(f); }
+
+    mz_sb_free(&vs);
+    mz_sb_free(&ps);
+}
+
+/* ------------------------------------------------------------------ */
+/* SPIR-V cache                                                        */
+/* ------------------------------------------------------------------ */
+
+#ifdef MZ_WITH_VK
+static const vk_cache_ent_t *cache_find(uint64_t key) {
+    uint32_t i;
+    for (i = 0; i < g.ncache; ++i)
+        if (g.cache[i].key == key) return &g.cache[i];
+    return NULL;
+}
+
+/* Parse an MZVKSHD1 blob into g.cache.  The entry pointers alias `b`, so the
+ * blob must stay alive for the lifetime of the context; `owned` says whether
+ * cache_load owns those bytes (external file) or they are static (embedded). */
+static void cache_parse(const uint8_t *b, size_t n, int owned) {
+    uint32_t i, count;
+    const uint8_t *p;
+
+    if (n < 12 || n > 128 * 1024 * 1024) return;
+    if (memcmp(b, "MZVKSHD1", 8) != 0) return;
+    count = rd32(b + 8);
+    if (count > 65536) return;
+
+    g.cache = (vk_cache_ent_t *)calloc(count ? count : 1, sizeof *g.cache);
+    if (!g.cache) return;
+    p = b + 12;
+    for (i = 0; i < count; ++i) {
+        uint32_t vl, pl;
+        if ((size_t)(p - b) + 16 > n) break;
+        vl = rd32(p + 8);
+        pl = rd32(p + 12);
+        p += 16;
+        if (vl < 4 || pl < 4 || (size_t)(p - b) + vl + pl > n) break;
+        g.cache[g.ncache].key = rd64(p - 16);
+        g.cache[g.ncache].vs = p;
+        g.cache[g.ncache].vs_len = vl;
+        g.cache[g.ncache].ps = p + vl;
+        g.cache[g.ncache].ps_len = pl;
+        ++g.ncache;
+        p += vl + pl;
+    }
+    g.blob = owned ? (uint8_t *)b : NULL;
+}
+
+/* 1 when an external cache at `path` was loaded.  Returns 0 on any failure so
+ * the caller can fall back to the embedded copy. */
+static int cache_try_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    long n;
+    uint8_t *b;
+
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n < 12 || n > 128 * 1024 * 1024) { fclose(f); return 0; }
+    b = (uint8_t *)malloc((size_t)n);
+    if (!b) { fclose(f); return 0; }
+    if (fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); return 0; }
+    fclose(f);
+    cache_parse(b, (size_t)n, 1);
+    if (!g.ncache) {
+        free(b);
+        if (g.cache) { free(g.cache); g.cache = NULL; }
+        g.blob = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+static void cache_load(void) {
+    const char *path = getenv("MONTEZUMA_VK_CACHE");
+
+    if (!path || !*path) path = "vk_shaders.bin";
+    if (cache_try_file(path)) {
+        fprintf(stderr, "[vk] cache: %u shader pairs from %s\n", g.ncache, path);
+        return;
+    }
+    cache_parse(mz_vk_embed_blob, (size_t)mz_vk_embed_blob_len, 0);
+    if (g.ncache) {
+        fprintf(stderr, "[vk] cache: %u shader pairs from built-in table\n",
+                g.ncache);
+        return;
+    }
+    fprintf(stderr, "[vk] no SPIR-V cache at %s and built-in table unusable; "
+                    "all draws use the CPU raster\n", path);
+}
+
+/* ------------------------------------------------------------------ */
+/* Texture and vertex conversion                                       */
+/* ------------------------------------------------------------------ */
+
+/* Convert the bound surface into top-down RGBA8 for the GPU sampler.  The
+ * pixel work lives in mz_tex_fmt (covered by test_tex_fmt); this function only
+ * resolves the guest handle, sizes the scratch buffer and applies the
+ * fallback.  Unsupported formats used to become a white 1x1 block in the GPU
+ * path even though the CPU raster decoded them -- masks (L8/A8) and the
+ * non-RGB565 16-bit formats were the visible casualties. */
+static const uint8_t *texture_rgba(const mz_draw_cmd_t *cmd,
+                                   uint32_t *w, uint32_t *h) {
+    static const uint8_t white[4] = { 255, 255, 255, 255 };
+    const mz_tex_entry_t *e = cmd->st.texture ? mz_tex_find(cmd->st.texture) : NULL;
+    uint32_t fmt;
+    size_t need;
+    const uint8_t *src;
+    if (!e || !e->w || !e->h || !e->pixel_va) {
+        *w = *h = 1;
+        return white;
+    }
+    fmt = e->fmt;
+    /* D3DFMT_UNKNOWN with a 32-bit surface: the shim's CPU path treats it as
+     * A8R8G8B8 (raw DWORD passthrough).  Keep that fallback. */
+    if (fmt == MZ_FMT_UNKNOWN && e->bpp == 4) fmt = MZ_FMT_A8R8G8B8;
+    if (mz_tex_fmt_bpp(fmt) == 0) {
+        *w = *h = 1;
+        return white;
+    }
+    need = (size_t)e->w * e->h * 4;
+    if (need > g.texbuf_cap) {
+        uint8_t *n = (uint8_t *)realloc(g.texbuf, need);
+        if (!n) { *w = *h = 1; return white; }
+        g.texbuf = n;
+        g.texbuf_cap = need;
+    }
+    src = (const uint8_t *)hle_ptr(e->pixel_va);
+    if (!src || !mz_tex_fmt_surface(fmt, src, e->pitch,
+                                    g.texbuf, e->w, e->h)) {
+        *w = *h = 1;
+        return white;
+    }
+    *w = e->w;
+    *h = e->h;
+    return g.texbuf;
+}
+
+/* Content key for the texture upload dedup (r22).  mz_vk skips the staging
+ * copy + GPU upload when it sees the same key and size as its last upload.
+ * We compare against the previous converted RGBA8 bytes with memcmp (fast,
+ * and catches in-place texture updates); an unchanged texture reuses the same
+ * key, any change (or size change) allocates a fresh non-zero key. */
+static uint64_t tex_key_for(const uint8_t *tex, uint32_t w, uint32_t h) {
+    size_t n = (size_t)w * h * 4;
+    if (g.lastex && g.lastex_w == w && g.lastex_h == h &&
+        memcmp(g.lastex, tex, n) == 0)
+        return g.lastex_key;
+    if (n > g.lastex_cap) {
+        uint8_t *p = (uint8_t *)realloc(g.lastex, n);
+        if (!p) return 0;   /* no room to remember it: upload every time */
+        g.lastex = p;
+        g.lastex_cap = n;
+    }
+    memcpy(g.lastex, tex, n);
+    g.lastex_w = w;
+    g.lastex_h = h;
+    if (++g.texkey_next == 0) ++g.texkey_next;   /* 0 means "always upload" */
+    g.lastex_key = g.texkey_next;
+    return g.lastex_key;
+}
+
+/* Pack one triangle exactly as mz_sg_fvf_layout() describes it: the Vulkan
+ * pipeline binds attributes at the layout's offsets/formats, so the bytes we
+ * upload must follow the declaration rather than a hard-coded FVF.  Positions
+ * stay in world space for the non-RHW path: the generated VS applies mvp. */
+static uint32_t pack_vertices(const mz_draw_cmd_t *cmd, const mz_sg_layout_t *L,
+                              uint8_t *out) {
+    const uint32_t stride = L->stride[0];
+    uint32_t i, a;
+    memset(out, 0, (size_t)stride * 3);
+    for (i = 0; i < 3; ++i) {
+        const mz_draw_vertex_t *v = &cmd->v[i];
+        uint8_t *dst = out + (size_t)i * stride;
+        for (a = 0; a < L->attr_count; ++a) {
+            const mz_sg_attribute_t *at = &L->attr[a];
+            uint8_t *p = dst + at->offset;
+            switch (at->usage) {
+            case 0:  /* position */
+                if (at->type == 2 || at->type == 3) {
+                    memcpy(p, &v->x, 12);
+                    if (at->type == 3) memcpy(p + 12, &v->rhw, 4);
+                }
+                break;
+            case 10: /* colour */
+                if (at->type == 4) memcpy(p, &v->diffuse, 4);
+                break;
+            case 5:  /* texcoord */
+                if (at->type == 0) memcpy(p, &v->u, 4);
+                else if (at->type >= 1) memcpy(p, &v->u, 8);
+                break;
+            case 4:  /* point size */
+                if (at->type == 0) { float one = 1.0f; memcpy(p, &one, 4); }
+                break;
+            default: break;   /* normal / unspecified: zero is a valid default */
+            }
+        }
+    }
+    return stride;
+}
+
+/* ------------------------------------------------------------------ */
+/* Constants                                                           */
+/* ------------------------------------------------------------------ */
+
+static void fill_constants(const mz_draw_cmd_t *cmd, const mz_sg_programs_t *P,
+                           const mz_sg_layout_t *L, uint32_t w, uint32_t h,
+                           uint8_t *vsc, uint8_t *vsp, uint8_t *psc, uint8_t *psp) {
+    int k, v8, v0;
+    memset(vsc, 0, MZ_VK_VSC_SIZE);
+    memset(vsp, 0, MZ_VK_VSP_SIZE);
+    memset(psc, 0, MZ_VK_PSC_SIZE);
+    memset(psp, 0, MZ_VK_PSP_SIZE);
+    for (k = 0; k < 6; ++k) {
+        put_f32(vsc + k * 16 + 0, P->vertex_constants[k][0]);
+        put_f32(vsc + k * 16 + 4, P->vertex_constants[k][1]);
+        put_f32(vsc + k * 16 + 8, P->vertex_constants[k][2]);
+        put_f32(vsc + k * 16 + 12, P->vertex_constants[k][3]);
+    }
+    put_f32(vsp + 0, (63.0f / 64.0f) / (float)w);
+    put_f32(vsp + 4, -(63.0f / 64.0f) / (float)h);
+    {
+        uint32_t mask = 0, i;
+        for (i = 0; i < L->attr_count; ++i)
+            if (L->attr[i].type == 4 && L->attr[i].reg < 16)
+                mask |= 1u << L->attr[i].reg;
+        memcpy(vsp + 272, &mask, 4);     /* VSP.bgra.x */
+    }
+    for (k = 0; k < 16; ++k) {
+        put_f32(vsp + 16 + k * 16 + 0, 1.0f);
+        put_f32(vsp + 16 + k * 16 + 4, 1.0f);
+        put_f32(vsp + 16 + k * 16 + 8, 1.0f);
+        put_f32(vsp + 16 + k * 16 + 12, 1.0f);
+    }
+    for (k = 0; k < 2; ++k) {
+        put_f32(psc + k * 16 + 0, P->pixel_constants[k][0]);
+        put_f32(psc + k * 16 + 4, P->pixel_constants[k][1]);
+        put_f32(psc + k * 16 + 8, P->pixel_constants[k][2]);
+        put_f32(psc + k * 16 + 12, P->pixel_constants[k][3]);
+    }
+    put_f32(psp + 0, (float)cmd->st.alpharef / 255.0f);
+    v8 = cmd->st.alphatest ? (int)cmd->st.alphafunc : 8;
+    memcpy(psp + 4, &v8, 4);
+    v0 = 0;
+    memcpy(psp + 8, &v0, 4);            /* fog_mode */
+    put_f32(psp + 16, 0.0f);
+    put_f32(psp + 20, 0.0f);
+    put_f32(psp + 24, 0.0f);
+    put_f32(psp + 28, 1.0f);            /* fog_color.a */
+}
+
+static uint8_t blend_factor(uint32_t d3d) {
+    switch (d3d) {
+    case 1:  return 0;   /* ZERO                -> VK_BLEND_FACTOR_ZERO */
+    case 2:  return 1;   /* ONE                 -> ONE */
+    case 3:  return 2;   /* SRCCOLOR            -> SRC_COLOR */
+    case 4:  return 3;   /* INVSRCCOLOR         -> ONE_MINUS_SRC_COLOR */
+    case 5:  return 6;   /* SRCALPHA            -> SRC_ALPHA */
+    case 6:  return 7;   /* INVSRCALPHA         -> ONE_MINUS_SRC_ALPHA */
+    case 7:  return 8;   /* DESTALPHA           -> DST_ALPHA */
+    case 8:  return 9;   /* INVDESTALPHA        -> ONE_MINUS_DST_ALPHA */
+    case 9:  return 4;   /* DESTCOLOR           -> DST_COLOR */
+    case 10: return 5;   /* INVDESTCOLOR        -> ONE_MINUS_DST_COLOR */
+    case 11: return 14;  /* SRCALPHASAT         -> SRC_ALPHA_SATURATE */
+    default: return 1;   /* unknown: treat as ONE */
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Frame compositing                                                   */
+/* ------------------------------------------------------------------ */
+
+static void composite_frame(void) {
+    uint8_t *fb, *src;
+    uint32_t w, h, pitch, x, y;
+    size_t need;
+    if (!g.rgba || mz_render_fb(&fb, &w, &h, &pitch) != 0) return;
+    need = (size_t)w * h * 4;
+    if (need > g.rgba_cap) return;
+    src = g.rgba;
+    /* The GPU target is initialised with D3DCLEAR_TARGET's colour and alpha,
+     * so blending already happened on the GPU.  Alpha in the readback is not
+     * coverage: D3D's presentation ignores it.  Copy every pixel opaquely. */
+    for (y = 0; y < h; ++y) {
+        uint8_t *dst = fb + (size_t)y * pitch;
+        const uint8_t *s = src + (size_t)y * w * 4;
+        for (x = 0; x < w; ++x) {
+            dst[x * 4 + 0] = s[x * 4 + 2];   /* guest DWORD is AARRGGBB */
+            dst[x * 4 + 1] = s[x * 4 + 1];
+            dst[x * 4 + 2] = s[x * 4 + 0];
+            dst[x * 4 + 3] = 255;
+        }
+    }
+}
+
+/* Create the surface + swapchain on the first GPU frame.  Two sources:
+ *   MONTEZUMA_VK_SURFACE=headless -> VK_EXT_headless_surface (no window; lets
+ *        the swapchain/present path run under lavapipe in tests).
+ *   otherwise the win32hle SDL window, which must have been created with
+ *        SDL_WINDOW_VULKAN (MONTEZUMA_GL=2 makes main.c do that); then
+ *        SDL_Vulkan_CreateSurface builds the surface for our instance.
+ * Any failure is logged once and the offscreen readback path stays in use. */
+static void try_present(uint32_t w, uint32_t h) {
+    const char *mode;
+    char err[256] = "";
+    uint32_t sw = 0, sh = 0;
+
+    if (g.present_tried || g.mode != MODE_GPU) return;
+    g.present_tried = 1;
+    mode = getenv("MONTEZUMA_VK_SURFACE");
+    if (mode && !strcmp(mode, "headless")) {
+        if (mz_vk_surface_headless(w, h, err, sizeof err) == 0) {
+            g.present_ok = 1;
+            mz_vk_present_size(&sw, &sh);
+            fprintf(stderr, "[vk] present: headless surface, swapchain %ux%u\n", sw, sh);
+        } else {
+            fprintf(stderr, "[vk] present: headless surface failed: %s (offscreen path)\n", err);
+        }
+        return;
+    }
+    {
+        SDL_Window *win = hle_screen_sdl_window();
+        VkSurfaceKHR surf = NULL;
+        void *inst = mz_vk_instance();
+        if (!win || !inst) return;   /* no window: keep the offscreen path */
+        if (SDL_Vulkan_CreateSurface(win, (VkInstance)inst, &surf) != SDL_TRUE) {
+            fprintf(stderr, "[vk] present: SDL_Vulkan_CreateSurface: %s (offscreen path)\n",
+                    SDL_GetError());
+            return;
+        }
+        if (mz_vk_surface_set((void *)(uintptr_t)surf, w, h, err, sizeof err) != 0) {
+            fprintf(stderr, "[vk] present: surface_set failed: %s (offscreen path)\n", err);
+            return;
+        }
+        g.present_ok = 1;
+        mz_vk_present_size(&sw, &sh);
+        if (sw && sh) {
+            g.pres_w = sw;
+            g.pres_h = sh;
+            hle_screen_gl_picture((int)w, (int)h, 0, 0, (int)sw, (int)sh);
+        }
+        fprintf(stderr, "[vk] present: window surface, swapchain %ux%u\n", sw, sh);
+    }
+}
+
+#endif /* MZ_WITH_VK */
+
+/* ------------------------------------------------------------------ */
+/* Backend callbacks                                                   */
+/* ------------------------------------------------------------------ */
+
+static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
+    mz_sg_layout_t L;
+    mz_sg_programs_t P;
+    const char *why = NULL;
+    uint64_t key;
+    uint32_t w, h;
+
+    (void)ctx;
+    if (!cmd) return;
+    w = cmd->vp_w ? cmd->vp_w : 640;
+    h = cmd->vp_h ? cmd->vp_h : 480;
+
+    if (build_shaders(cmd, w, h, &L, &P, &key, &why) != 0) {
+        ++g.gen_failures;
+        if (g.gen_failures <= 4)
+            fprintf(stderr, "[vk] shader gen failed: %s (fvf=%08x)\n",
+                    why ? why : "?", cmd->st.fvf);
+        mz_render_cpu_draw(cmd);
+        return;
+    }
+
+    if (g.mode == MODE_PROBE) {
+        ++g.probe_draws;
+        if (g.probe_draws == 1 || (g.probe_draws % 500) == 0)
+            fprintf(stderr, "[vk] probe draw=%llu fvf=%08x seen=%u\n",
+                    (unsigned long long)g.probe_draws, cmd->st.fvf, g.nseen);
+        if (!seen_before(key, 0)) {
+            seen_before(key, 1);
+            dump_one(key, &P, cmd);
+        }
+        mz_render_cpu_draw(cmd);
+        return;
+    }
+
+#ifdef MZ_WITH_VK
+    {
+        const vk_cache_ent_t *ent = cache_find(key);
+        mz_vk_pipe_t pipe;
+        uint8_t verts[512];   /* 3 * max FVF stride (16 attrs * 16 bytes) */
+        uint32_t stride;
+        const uint8_t *tex;
+        uint32_t tw, th;
+        uint8_t vsc[MZ_VK_VSC_SIZE], vsp[MZ_VK_VSP_SIZE];
+        uint8_t psc[MZ_VK_PSC_SIZE], psp[MZ_VK_PSP_SIZE];
+        mz_vk_draw_t d;
+        char err[256] = "";
+        uint8_t *fb;
+        uint32_t fbw, fbh, pitch;
+        int rc;
+
+        if (!ent) {
+            ++g.cache_miss;
+            mz_render_cpu_draw(cmd);
+            return;
+        }
+        if (!g.frame_active) {
+            g.frame_w = g.frame_h = 0;
+            if (mz_render_fb(&fb, &fbw, &fbh, &pitch) == 0 && fbw && fbh) {
+                g.frame_w = fbw;
+                g.frame_h = fbh;
+            } else {
+                g.frame_w = w;
+                g.frame_h = h;
+            }
+            {
+                uint32_t c = mz_render_clear_color();   /* AARRGGBB */
+                uint32_t rgba = ((c >> 16) & 255u) << 24 | ((c >> 8) & 255u) << 16 |
+                                (c & 255u) << 8 | ((c >> 24) & 255u);
+                if (mz_vk_frame_begin(g.frame_w, g.frame_h, rgba,
+                                      err, sizeof err) != 0) {
+                    fprintf(stderr, "[vk] frame_begin: %s\n", err);
+                    mz_render_cpu_draw(cmd);
+                    return;
+                }
+            }
+            g.frame_active = 1;
+        }
+        stride = pack_vertices(cmd, &L, verts);
+        if (stride == 0 || stride > sizeof verts) {
+            mz_render_cpu_draw(cmd);
+            return;
+        }
+        tex = texture_rgba(cmd, &tw, &th);
+        fill_constants(cmd, &P, &L, g.frame_w, g.frame_h, vsc, vsp, psc, psp);
+        memset(&pipe, 0, sizeof pipe);
+        if (cmd->st.alphablend) {
+            pipe.blend_enable = 1;
+            pipe.src_blend = blend_factor(cmd->st.srcblend);
+            pipe.dst_blend = blend_factor(cmd->st.dstblend);
+        }
+        memset(&d, 0, sizeof d);
+        d.width = g.frame_w; d.height = g.frame_h;
+        d.vs_spv = ent->vs; d.vs_spv_len = ent->vs_len;
+        d.ps_spv = ent->ps; d.ps_spv_len = ent->ps_len;
+        d.vs_const = vsc; d.vs_param = vsp;
+        d.ps_const = psc; d.ps_param = psp;
+        d.tex_rgba = tex; d.tex_w = tw; d.tex_h = th;
+        d.tex_key = tex_key_for(tex, tw, th);
+        d.verts = verts; d.vert_count = 3; d.vert_stride = stride;
+        d.layout = &L;
+        d.clear = 0;
+        d.pipe = &pipe;
+        d.sampler_filter = (uint8_t)(cmd->st.texlin[0] ? 1 : 0);
+        d.sampler_addr_u = cmd->st.texaddu[0] == 3 ? 2
+                         : cmd->st.texaddu[0] == 2 || cmd->st.texaddu[0] == 4 ? 0 : 1;
+        d.sampler_addr_v = cmd->st.texaddrv[0] == 3 ? 2
+                         : cmd->st.texaddrv[0] == 2 || cmd->st.texaddrv[0] == 4 ? 0 : 1;
+        {
+        }
+        rc = mz_vk_frame_draw(&d, err, sizeof err);
+        if (rc != 0) {
+            ++g.cpu_fallback;
+            mz_render_cpu_draw(cmd);
+            return;
+        }
+        ++g.gpu_draws;
+        (void)pitch;
+    }
+#else
+    mz_render_cpu_draw(cmd);
+#endif
+}
+
+static void vk_frame(void *ctx, uint32_t frame_no) {
+    (void)ctx;
+#ifdef MZ_WITH_VK
+    if (g.mode == MODE_GPU && g.frame_active)
+        try_present(g.frame_w, g.frame_h);
+    if (g.frame_active) {
+        if (g.present_ok) {
+            char err[256] = "";
+            if (mz_vk_frame_present(err, sizeof err) == 0) {
+                uint32_t sw = 0, sh = 0;
+                ++g.presents;
+                /* the swapchain can be rebuilt after a resize; keep the
+                 * window-to-picture mouse mapping in step with it */
+                if (mz_vk_present_size(&sw, &sh) == 0 &&
+                    (sw != g.pres_w || sh != g.pres_h)) {
+                    g.pres_w = sw;
+                    g.pres_h = sh;
+                    hle_screen_gl_picture((int)g.frame_w, (int)g.frame_h,
+                                          0, 0, (int)sw, (int)sh);
+                }
+            } else {
+                static int shown;
+                if (shown++ < 4)
+                    fprintf(stderr, "[vk] frame_present: %s\n", err);
+            }
+        } else {
+            size_t need;
+            char err[256] = "";
+            need = (size_t)g.frame_w * g.frame_h * 4;
+            if (need > g.rgba_cap) {
+                uint8_t *n = (uint8_t *)realloc(g.rgba, need);
+                if (n) { g.rgba = n; g.rgba_cap = need; }
+            }
+            if (g.rgba && g.rgba_cap >= need) {
+                if (mz_vk_frame_end(g.rgba, err, sizeof err) == 0) composite_frame();
+                else fprintf(stderr, "[vk] frame_end: %s\n", err);
+            }
+        }
+        g.frame_active = 0;
+    }
+#endif
+    if (g.stats_on && (frame_no % 120u) == 0) {
+#ifdef MZ_WITH_VK
+        mz_vk_stats_t st;
+        mz_vk_get_stats(&st);
+        fprintf(stderr, "[vk] frame=%u gpu=%llu cpu=%llu miss=%llu shaders=%u present=%llu texup=%u\n",
+                frame_no, (unsigned long long)g.gpu_draws,
+                (unsigned long long)g.cpu_fallback,
+                (unsigned long long)g.cache_miss, g.ncache,
+                (unsigned long long)g.presents, st.tex_uploads);
+#else
+        fprintf(stderr, "[vk] frame=%u gpu=%llu cpu=%llu miss=%llu shaders=%u present=%llu\n",
+                frame_no, (unsigned long long)g.gpu_draws,
+                (unsigned long long)g.cpu_fallback,
+                (unsigned long long)g.cache_miss, g.ncache,
+                (unsigned long long)g.presents);
+#endif
+    }
+}
+
+static int vk_present(void *ctx) {
+    (void)ctx;
+    /* With a live swapchain the frame was presented straight to the window,
+     * so the shim must not blit the guest back buffer as well. */
+    return g.present_ok ? 1 : 0;
+}
+
+static const mz_render_backend_t g_be = {
+    "vulkan 1.0 (offscreen or swapchain present)", NULL, vk_draw, vk_frame, vk_present
+};
+
+void mz_vk_backend_init(void) {
+    const char *be = getenv("MONTEZUMA_RENDER_BACKEND");
+    const char *dir;
+
+    if (be && !strcmp(be, "vkprobe")) {
+        g.mode = MODE_PROBE;
+        dir = getenv("MONTEZUMA_VK_SHADERDIR");
+        snprintf(g.dir, sizeof g.dir, "%s", dir && *dir ? dir : "vk_shaders");
+        MZ_MKDIR(g.dir);
+        {
+            char path[768];
+            FILE *f;
+            snprintf(path, sizeof path, "%s/manifest.txt", g.dir);
+            f = fopen(path, "w");       /* truncate: one capture per run */
+            if (f) fclose(f);
+        }
+        fprintf(stderr, "[vk] probe mode: writing shaders to %s/\n", g.dir);
+        mz_render_register(&g_be);
+        return;
+    }
+    if (!be || strcmp(be, "vk") != 0) return;
+#ifndef MZ_WITH_VK
+    fprintf(stderr, "[vk] not compiled in (build with -DMONTEZUMA_VK=ON); "
+                    "keeping the CPU raster\n");
+    return;
+#endif
+    g.mode = MODE_GPU;
+    g.stats_on = getenv("MONTEZUMA_VK_STATS") != NULL;
+#ifdef MZ_WITH_VK
+    cache_load();
+#endif
+    mz_render_register(&g_be);
+}

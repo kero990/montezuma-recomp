@@ -1,0 +1,30 @@
+// Top-level build file for the Android shell of the Montezuma recompilation.
+//
+// The project is SDL2's android-project template (SDLActivity in
+// org.libsdl.app) with the game's native part supplied by the top-level
+// Nothing native is built by Gradle.  tools/build_android.sh builds libmain.so
+// with the top-level CMakeLists.txt and the NDK toolchain, and copies it (with
+// libSDL2.so / libSDL2_ttf.so from tools/build_sdl_android.sh) into
+// app/src/main/jniLibs; Gradle only packages those + assets/game/.
+// See docs/BUILD-MOBILE.md.
+
+buildscript {
+    repositories {
+        mavenCentral()
+        google()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.1.1'
+    }
+}
+
+allprojects {
+    repositories {
+        mavenCentral()
+        google()
+    }
+}
+
+task clean(type: Delete) {
+    delete rootProject.buildDir
+}

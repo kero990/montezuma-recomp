@@ -1,0 +1,50 @@
+# --- Game files: not ours to distribute -------------------------------------
+# The installed game (TheTreasuresofMontezuma.exe, Data/, Music/, bass.dll) is
+# copyrighted. Put your own copy in ./assets or point MONTEZUMA_GAME_DIR at it;
+# see docs/GAME_DATA.md. Nothing under here is ever committed.
+/assets/
+/game-data/
+
+# --- Recompiled C sources: generated, not distributed ----------------------
+# docs/RECOMPILED_CODE.md explains why and how to supply your own. The manifest
+# of expected files/checksums *is* tracked, so a generated tree can be checked.
+/src/game/recomp/gen/*
+!/src/game/recomp/gen/MANIFEST.sha256
+
+# --- Build trees ------------------------------------------------------------
+/build/
+/build-*/
+/cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+montezuma
+
+# --- Local scratch ----------------------------------------------------------
+/work/
+/out/
+*.log
+*.ppm
+*.wav
+core
+core.*
+
+# --- Editors / OS -----------------------------------------------------------
+.vscode/
+.idea/
+.cache/
+.DS_Store
+Thumbs.db
+
+# CI inputs downloaded by tools/ci_deps.sh
+/.ci-deps/
+
+# Scratch files from shader/Vulkan experiments
+/mz_vk_test*.png
+/mz_vk_tmp_*

@@ -1,0 +1,182 @@
+# 移动端移植（Android / iOS）
+
+同一个静态重编译出来的游戏，桌面路径是 `build/montezuma <EXE>`；移动端把同一份
+`MAIN_SOURCES + HLE_SOURCES + GEN_SOURCES` 编译成平台要求的入口形态，SDL2 负责
+窗口、输入、音频，Vulkan（Android 的 libvulkan / iOS 的 MoltenVK）负责渲染。
+
+## 当前状态
+
+| 平台 | 状态 | 说明 |
+|---|---|---|
+| Android arm64-v8a | **原生库已在本机（WSL1 + NDK r27c）完整编译链接出 `libmain.so`** | `platform/android/` 壳、清单、资源、`tools/build_*.sh` 已就绪；Gradle **只打包**（不调 NDK/CMake），需要 JDK 17 + Android SDK。本机没有，交给 GitHub Actions（见下文 CI 一节） |
+| iOS arm64 | 配置、入口与 `tools/build_sdl_ios.sh` 已写好，**未在 Mac 上验证** | GitHub Actions 的 `macos-14` job 负责首次真机构建（暂设为不卡主流程） |
+| Linux 桌面 | 既有路径不变 | Android/iOS 的改动全部在 `#if ANDROID/APPLE/MZ_IOS` 或 `mz_platform.c` 末尾；CI 里用 lavapipe 跑 `test_vk_offscreen` |
+
+## 代码层面已经做了的适配
+
+- **入口**
+  - Android：`CMakeLists.txt` 在 `ANDROID` 下把目标改为 `SHARED` 库、`OUTPUT_NAME main`；
+    `libSDL2.so` 的 `SDLActivity` 加载 `libmain.so` 并 `dlsym("SDL_main")`。
+    `src/main.c` 在 `__ANDROID__ || MZ_IOS` 下包含 `<SDL2/SDL_main.h>`，把 `main` 改名为 `SDL_main`。
+  - iOS：`add_executable(... MACOSX_BUNDLE)`，SDL 的 UIKit `main` 调用 `SDL_main`。
+- **guest 地址空间**：Android arm64 内核常是 39 位用户 VA（512 GiB），16 TiB 的
+  `RECOMP_MEM_BASE` 映射不了，`CMakeLists.txt` 在 `ANDROID` 下默认
+  `MONTEZUMA_DYNAMIC_MEM=ON`（g_mem_base 运行期挑选，语义相同，只是每次 guest 访问多一次加载）。
+- **渲染**：`ANDROID` 下默认 `MONTEZUMA_VK=ON`；`main.c` 在移动端默认设
+  `MONTEZUMA_RENDER_BACKEND=vk`，没有 Vulkan 设备时照旧回退 CPU 软光栅。
+  `mz_vk.c` 增加了 `VK_KHR_android_surface` / `VK_EXT_metal_surface` 扩展候选；
+  iOS 没有 loader 可 `dlopen`，用 `MONTEZUMA_VK_LINKED=ON` + `MONTEZUMA_VK_LIB=libMoltenVK.a`，
+  `vkGetInstanceProcAddr` 直接取自静态库（iOS 下 CMake 强制打开 LINKED）。
+- **资源/路径**（`src/mz_platform.c`，`src/main.c` 启动时调用）
+  - 桌面：`argv[1]` 原样返回。
+  - Android：`assets/game/` 首次启动解包到 `SDL_AndroidGetInternalStoragePath()/game/`
+    （AAssetManager 递归拷贝），之后 EXE 路径固定指向那里；删除应用数据即重新解包。
+  - iOS：`Montezuma.app/game/` 首次启动拷贝到 `SDL_GetPrefPath()` 下（Documents 里的可写目录）。
+  - 移动端 `argc < 2` 不再报 usage。
+- **崩溃栈**：Android 无 `execinfo.h`，`crash_trace.c` 在 `__ANDROID__` 下输出占位信息。
+- **SDL 栈**（`cmake/PlatformSDL.cmake`）：`ANDROID OR APPLE` 时从 `MONTEZUMA_SDL2_DIR`
+  导入 `SDL2::SDL2`、`SDL2_ttf::SDL2_ttf`（附带 `Freetype::Freetype`）；iOS 另外附带
+  `libSDL2main.a`。Android 额外链接 `android log`。
+
+## Android 构建
+
+### 依赖
+
+| 组件 | 说明 |
+|---|---|
+| NDK | r27c（clang 18.0.3），`ANDROID_NDK_HOME` 或 `--ndk` |
+| CMake | ≥ 3.20 |
+| SDL 前缀 | `tools/build_sdl_android.sh` 一键构建 SDL2 2.30.11 + freetype 2.13.3 + SDL2_ttf 2.22.0（arm64-v8a，API 24） |
+| 游戏文件 | 同桌面（`docs/GAME_DATA.md`），默认取仓库根 `assets/` |
+| APK 打包（可选） | JDK 17 + Android SDK（`platforms;android-34`、`build-tools;34.0.0`） |
+
+### 一键流程
+
+```sh
+# 1. SDL 栈 -> build/android-deps/prefix（默认经 ghfast.top 镜像下载源码）
+bash tools/build_sdl_android.sh --ndk /opt/android/android-ndk-r27c -j2
+
+# 2. 只编 native 库（不需要 SDK/JDK，WSL 里可跑；产物 build/android-game/libmain.so）
+bash tools/build_android.sh --native-only -j2
+
+# 3. 完整 APK（需要 JDK 17 + ANDROID_HOME）
+bash tools/build_android.sh --sdl-dir build/android-deps/prefix -j2
+#  -> platform/android/app/build/outputs/apk/debug/app-debug.apk
+#  adb install -r <apk>；日志 adb logcat -s SDL montezuma DEBUG
+```
+
+`build_android.sh` 做三件事：
+
+1. `cmake -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake
+   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DMONTEZUMA_SDL2_DIR=...`
+   构建 `libmain.so`；
+2. 把 `libmain.so`、`libSDL2.so`、`libSDL2_ttf.so` 拷进
+   `platform/android/app/src/main/jniLibs/arm64-v8a/`，把 `TheTreasuresofMontezuma.exe`、
+   `bass.dll`、`Data/`、`Music/` 拷进 `src/main/assets/game/`（这些都在 `.gitignore` 里）；
+3. 写 `platform/android/local.properties`（只有 `sdk.dir`，不入库），然后
+   `sh ./gradlew --no-daemon assembleDebug`。Gradle **不调用 NDK/CMake**：`app/build.gradle`
+   把步骤 2 暂存好的 `libmain.so`、`libSDL2*.so` 和 `assets/game/` 原样打进 APK，
+   所以 AGP 版本与 NDK 版本互相独立。
+
+### APK 里的启动链路
+
+```
+SDLActivity (Java, org.libsdl.app)
+  -> System.loadLibrary("SDL2")    libSDL2.so
+  -> System.loadLibrary("main")    libmain.so
+  -> dlsym("SDL_main")             main.c 的 main()
+  -> mz_platform_game_exe()        首次解包 assets/game -> /data/data/org.montezuma.recomp/files/game
+  -> recomp_host_boot(exe)         与桌面同一套 HLE + Vulkan
+```
+
+`AndroidManifest.xml`：`sensorLandscape`、全屏无标题栏主题、API 24+、无任何权限；
+`android:hardwareAccelerated="true"` 下 Vulkan 表面由 `SDL_Vulkan_CreateSurface` 创建。
+
+### WSL1 上踩过的坑（脚本/文档已规避）
+
+- **NDK r27c 的 clang-18 在 WSL1 上 `Exec format error`**：PIE 可执行文件最后一个
+  `PT_LOAD` 段 `p_align=0x200000`，WSL1 的 4.4 内核拒绝加载。改 ELF 头该段 align 为
+  `0x1000` 即可（只改 `toolchains/llvm/prebuilt/linux-x86_64/bin/clang-18` 自身，
+  `clang-19` 以外其他组件不受影响）。脚本检测到 `clang` 跑不起来时会在报错里提示。
+- **wslfs 上 `tar -xzf` 解压带符号链接的源码包报 `Function not implemented`**：
+  `build_sdl_android.sh` 用 Python `tarfile` 解压。
+
+### 触控与输入现状
+
+- **单指点击/拖动**：SDL2 默认把触摸合成为鼠标事件（`SDL_HINT_TOUCH_MOUSE_EVENTS`
+  默认开，合成事件的 `which == SDL_TOUCH_MOUSEID`），而 `hle_screen_pump()`
+  （`vendor/win32hle/screen.c`）对 `SDL_MOUSEMOTION` / `SDL_MOUSEBUTTONDOWN/UP`
+  不区分来源，经 `to_game()` 映射后就是 guest 的 `WM_MOUSEMOVE` / `WM_LBUTTONDOWN/UP`。
+  所以点选菜单、点击消除**理论上已可用**，但还没有在真机上验证过。
+- **待做/待验证**：
+  - 真机验证触控手感与 `confine_update()` 的鼠标抓取（`SDL_SetRelativeMouseMode`）
+    在 Android/iOS 上是否干扰点击回传；
+  - 多点触控/手势（右键 = 双指或长按）目前没有单独处理；
+  - 软键盘/文本输入（角色名等）未接 `SDL_StartTextInput`。
+- **其他已知限制**：APK 签名/图标仍是 SDL 模板默认的 `ic_launcher.png`，发布需自备
+  keystore；首次启动解包是纯文件拷贝，没有进度条（几百 MB 数据在低端机可能几秒到十几秒）。
+
+## GitHub Actions（无本地 SDK/Mac 时在这里编）
+
+`.github/workflows/ci.yml` 在 GitHub 托管 runner 上跑四个 job：
+
+| job | runner | 做什么 |
+|---|---|---|
+| `deps` | ubuntu-latest | 检查两个不入库的输入是否就绪；不就绪则跳过后面三个 job（不标红） |
+| `linux` | ubuntu-latest | 装 `libsdl2-dev` 等，`-DMONTEZUMA_VK=ON` 全量构建 + 用 Mesa lavapipe 跑 `test_vk_offscreen` |
+| `android` | ubuntu-latest | 装 JDK 17 / SDK 34 / NDK r27c，缓存 SDL 前缀，编 `libmain.so` + `assembleDebug` APK；产物 artifact：`libmain-android-arm64`、`apk-debug` |
+| `ios` | macos-14 | `build_sdl_ios.sh` 编静态 SDL，取 MoltenVK 1.4.2 静态库，Xcode 无签名编 `Montezuma.app` 并附上 `game/`，产物：`ios-app-unsigned`（暂设 `continue-on-error`，Mac 上跑绿后去掉） |
+
+### 两个不入库的输入怎么进 CI
+
+`src/game/recomp/gen/`（生成代码）和 `assets/`（游戏文件）被 `.gitignore` 排除，
+CI 从**同一个仓库**的 `deps` release 取两个压缩包（`GITHUB_TOKEN` 对私有库同样可读）：
+
+```sh
+# 在生成过代码、放好游戏文件的机器上（仓库根目录）：
+tar -czf gen.tar.gz  -C . src/game/recomp/gen
+tar -czf game.tar.gz -C . assets
+gh release create deps gen.tar.gz game.tar.gz -R <owner>/<repo> --title "CI inputs"
+```
+
+两个压缩包内路径都相对仓库根（`src/game/recomp/gen/...`、`assets/...`），
+`tools/ci_deps.sh` 下载后直接解到仓库根。若你选择把这两样直接提交进私有仓库，
+脚本检测到文件已在树里就什么都不做（`tools/ci_deps.sh --check` 输出 `ready=true`）。
+
+触发：`workflow_dispatch`、推送到 `main`/`master`、PR。首次使用步骤：
+push 仓库 → 建 `deps` release → 在 Actions 页手动 Run workflow（或再 push 一次）。
+
+## iOS 构建（需 Mac，尚未验证）
+
+```sh
+# 1. 在 macOS 上编 iOS 静态 SDL 栈 -> build/ios-deps/prefix
+bash tools/build_sdl_ios.sh --prefix "$PWD/build/ios-deps/prefix" -j2
+
+# 2. 取 MoltenVK 1.4.2 的 iOS 包（34 MB）：
+#    https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar
+#    解压后：MoltenVK/MoltenVK/include/vulkan/vulkan.h
+#            MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a
+tar -xf MoltenVK-ios.tar
+
+# 3. 配置并构建（无签名）
+cmake -S . -B build-ios -G Xcode \
+  -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DMONTEZUMA_SDL2_DIR="$PWD/build/ios-deps/prefix" \
+  -DMONTEZUMA_VK=ON \
+  -DMZ_VK_INCLUDE="$PWD/MoltenVK/MoltenVK/include" \
+  -DMONTEZUMA_VK_LIB="$PWD/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
+cmake --build build-ios --config Release -- \
+  -sdk iphoneos -destination 'generic/platform=iOS' \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+#  产物 build-ios/Release-iphoneos/Montezuma.app；把游戏文件拷成 Montezuma.app/game/
+#  （Info.plist 已开 UIFileSharingEnabled，首次启动再拷到 Documents）
+```
+
+- `CMakeLists.txt` 在 `IOS` 下设 `MACOSX_BUNDLE`、`platform/ios/Info.plist.in`、`MZ_IOS=1`、
+  强制 `MONTEZUMA_VK_LINKED=ON`，并链接 `UIKit/Foundation/Metal/OpenGLES/...` 框架。
+- `PlatformSDL.cmake` 在 `IOS` 下只找 `.a`，并把 `libSDL2main.a` 挂到 `SDL2::SDL2` 上。
+- `mz_vk.c` 的 `MZ_VK_LINKED` 分支用 `&vkGetInstanceProcAddr`，实例扩展包含
+  `VK_EXT_metal_surface`；`SDL_Vulkan_CreateSurface` 在 iOS 上即 WS/UIView 表面。
+- 未验证项：MoltenVK 具体 API 版本与 `mz_vk_backend.c` 的着色器/管线特性要求、
+  SDL 静态库的 `SDL_MAIN_NEEDED`、Xcode 工程签名（团队/描述文件）。

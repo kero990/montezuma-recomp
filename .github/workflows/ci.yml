@@ -1,0 +1,197 @@
+# =============================================================================
+# ci.yml - build/test the desktop and mobile ports on GitHub-hosted runners
+# =============================================================================
+# Jobs:
+#   deps     checks that the two non-git inputs are available (see below)
+#   linux    desktop build with Vulkan + the offscreen GPU test (lavapipe)
+#   android  libmain.so (NDK r27c) + debug APK (Gradle, JDK 17, SDK 34)
+#   ios      SDL2 static + MoltenVK + unsigned Montezuma.app (macos-14)
+#
+# The generated recompiled tree (src/game/recomp/gen) and the game files
+# (assets/) are not distributed with the repository. CI takes them from a
+# release tagged "deps" of this same repository (gen.tar.gz, game.tar.gz);
+# tools/ci_deps.sh --help explains how to create it. Without that release
+# (or without them committed in a private repo) the build jobs are skipped
+# instead of failing.
+# =============================================================================
+name: ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deps:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        name: Check CI inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci_deps.sh --check >> "$GITHUB_OUTPUT"
+      - name: Note when inputs are missing
+        if: steps.check.outputs.ready != 'true'
+        run: |
+          echo "::notice title=CI inputs missing::No 'deps' release with gen.tar.gz + game.tar.gz; build jobs skipped. See docs/BUILD-MOBILE.md."
+
+  linux:
+    needs: deps
+    if: needs.deps.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch generated sources and game data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci_deps.sh
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libsdl2-dev libsdl2-ttf-dev libvulkan-dev \
+            mesa-vulkan-drivers glslang-tools
+      - name: Configure and build (Vulkan on)
+        run: |
+          cmake -S . -B build-ci -DCMAKE_BUILD_TYPE=Release \
+            -DMONTEZUMA_VK=ON -DMZ_VK_INCLUDE=/usr/include
+          cmake --build build-ci -j2
+      - name: Vulkan offscreen test (lavapipe)
+        run: |
+          cc -std=c11 -O2 -Isrc test_vk_offscreen.c src/mz_vk.c src/mz_sm2dec.c \
+             src/mz_sm2glsl.c src/mz_shadergen.c -ldl -o test_vk_offscreen
+          GL=$(command -v glslang || command -v glslangValidator)
+          echo "glslang: $GL"
+          MZ_GLSLANG="$GL" timeout 120 ./test_vk_offscreen
+
+  android:
+    needs: deps
+    if: needs.deps.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      MONTEZUMA_GH_MIRROR: ""          # runners reach github.com directly
+      NDK_DIR: ${{ runner.temp }}/android-ndk-r27c
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch generated sources and game data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci_deps.sh
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK packages
+        run: sdkmanager --install "platforms;android-34" "build-tools;34.0.0"
+      - name: Cache NDK r27c
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NDK_DIR }}
+          key: ndk-r27c-linux
+      - name: Install NDK r27c
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fL --retry 3 -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          unzip -q /tmp/ndk.zip -d "$(dirname "$NDK_DIR")"
+          ls "$NDK_DIR/build/cmake/android.toolchain.cmake"
+      - name: Cache SDL stack
+        id: sdl-cache
+        uses: actions/cache@v4
+        with:
+          path: build/android-deps/prefix
+          key: sdl-android-2.30.11-2.22.0-2.13.3-${{ hashFiles('tools/build_sdl_android.sh') }}
+      - name: Build SDL stack (SDL2 + freetype + SDL2_ttf)
+        run: bash tools/build_sdl_android.sh --ndk "$NDK_DIR" --prefix "$PWD/build/android-deps/prefix" -j2
+      - name: Build libmain.so (arm64-v8a)
+        run: |
+          bash tools/build_android.sh --native-only -j2 \
+            --ndk "$NDK_DIR" \
+            --sdl-dir "$PWD/build/android-deps/prefix" \
+            --game-dir "$PWD/assets"
+          file build/android-game/libmain.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmain-android-arm64
+          path: build/android-game/libmain.so
+          retention-days: 7
+      - name: Build debug APK
+        run: |
+          bash tools/build_android.sh -j2 \
+            --ndk "$NDK_DIR" \
+            --sdl-dir "$PWD/build/android-deps/prefix" \
+            --game-dir "$PWD/assets"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-debug
+          path: platform/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+  ios:
+    needs: deps
+    if: needs.deps.outputs.ready == 'true'
+    runs-on: macos-14
+    timeout-minutes: 90
+    # Not verified on a Mac yet: let the job report its result without
+    # turning the whole workflow red. Remove this once the iOS build is green.
+    continue-on-error: true
+    env:
+      MONTEZUMA_GH_MIRROR: ""
+      IOS_MIN: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch generated sources and game data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci_deps.sh
+      - name: Show Xcode version
+        run: xcodebuild -version
+      - name: Build SDL stack for iOS
+        run: bash tools/build_sdl_ios.sh --prefix "$PWD/build/ios-deps/prefix" -j2
+      - name: Fetch MoltenVK (static iOS library + Vulkan headers)
+        run: |
+          curl -fL --retry 3 -o /tmp/MoltenVK-ios.tar \
+            https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar
+          tar -xf /tmp/MoltenVK-ios.tar -C "$PWD"
+          ls MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a
+      - name: Configure (Xcode, iOS arm64)
+        run: |
+          cmake -S . -B build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DMONTEZUMA_SDL2_DIR="$PWD/build/ios-deps/prefix" \
+            -DMONTEZUMA_VK=ON \
+            -DMZ_VK_INCLUDE="$PWD/MoltenVK/MoltenVK/include" \
+            -DMONTEZUMA_VK_LIB="$PWD/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
+      - name: Build unsigned Montezuma.app
+        run: |
+          cmake --build build-ios --config Release -- \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+          APP=$(find build-ios -maxdepth 3 -name 'Montezuma.app' -type d | head -n 1)
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          ls -la "$APP"
+      - name: Package app with game data
+        run: |
+          cp -R assets "$APP/game"
+          ditto -c -k --keepParent "$APP" Montezuma-ios-unsigned.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-app-unsigned
+          path: Montezuma-ios-unsigned.zip
+          if-no-files-found: error

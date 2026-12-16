@@ -1,0 +1,35 @@
+The Treasures of Montezuma - static recompilation (runtime layer)
+=================================================================
+
+Copyright (c) 2026 the montezuma-recomp authors. All rights reserved.
+
+No license is granted at this time. This repository is published for study and
+interoperability work; it is not a grant to copy, modify, or redistribute it in
+whole or in part beyond what GitHub's terms of service require. If you intend to
+reuse it, ask first - a LICENSE file may be added later.
+
+What this repository does NOT contain, and cannot grant you rights to:
+
+  * The game "The Treasures of Montezuma" (Alawar, 2006) in any form: the
+    executable, Data/, Music/, bass.dll, or any extracted asset. You must own a
+    copy and supply it yourself (docs/GAME_DATA.md).
+  * The recompiled C sources under src/game/recomp/gen/, which are a mechanical
+    translation of that executable. Only a manifest of file names and checksums
+    is published (docs/RECOMPILED_CODE.md).
+
+Third-party components:
+
+  * SDL2 and SDL2_ttf - zlib license, https://libsdl.org. Linked, not vendored.
+  * stb_vorbis (vendor/win32hle/stb_vorbis_impl.h) - public domain / MIT,
+    https://github.com/nothings/stb.
+  * The Win32/DirectX runtime layer under vendor/win32hle/ originates from the
+    win32hle project used by the X-Wing Alliance static recompilation effort.
+    Its own terms apply to those files; they are reproduced here unmodified
+    except where this project's fixes are marked in the comments.
+  * Direct3D 8 headers/ABI facts referenced by D3D8_VTABLE.md are documented for
+    interoperability; no Microsoft code is included.
+
+Reverse engineering for interoperability may be restricted in your
+jurisdiction. You are responsible for how you obtained the game files, for
+whether recompiling them is lawful where you are, and for what you do with the
+result.

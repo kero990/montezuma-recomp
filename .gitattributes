@@ -1,0 +1,13 @@
+# Keep the repository usable from Windows and Unix alike: sources and scripts
+# are LF, and Git must not rewrite them on checkout.
+* text=auto eol=lf
+*.c    text eol=lf
+*.h    text eol=lf
+*.md   text eol=lf
+*.sh   text eol=lf
+*.py   text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+NOTICE text eol=lf
+*.sha256 text eol=lf
+*.bat  text eol=crlf
