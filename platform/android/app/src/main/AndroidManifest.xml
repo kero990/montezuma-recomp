@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Android shell for the Montezuma recompilation (SDL2's SDLActivity, in
      org.libsdl.app, launches libSDL2.so -> libmain.so's SDL_main).
-     The game data is packaged as assets/game/... and unpacked on first start
-     into the app's internal storage by src/mz_platform.c. -->
+     The APK contains no game data: on first start GameImporter.java opens the
+     system folder picker and copies the user's game files into
+     Android/data/org.montezuma.recomp/files/game/ (see src/mz_platform.c). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     android:versionCode="1"
     android:versionName="1.0"

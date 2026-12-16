@@ -2,19 +2,23 @@
 # ci.yml - build/test the desktop and mobile ports on GitHub-hosted runners
 # =============================================================================
 # Jobs:
-#   deps     restores the non-git inputs (WebDAV -> Actions cache)
+#   deps     restores the non-git input (generated tree: WebDAV -> Actions cache)
 #   linux    desktop build with Vulkan + the offscreen GPU test (lavapipe)
 #   android  libmain.so (NDK r27c) + debug APK (Gradle, JDK 17, SDK 34)
 #   ios      SDL2 static + MoltenVK + unsigned Montezuma.app (macos-latest)
 #   release  on v* tags: publishes the three platform packages as a public
 #            GitHub Release (assets + SHA256SUMS.txt)
 #
-# The generated recompiled tree (src/game/recomp/gen) and the game files
-# (assets/) are not distributed with the repository: they are copyrighted
-# derivatives/copies of the game. The `deps` job downloads them from WebDAV
-# (secrets WEBDAV_URL / WEBDAV_USER / WEBDAV_PASS, see tools/ci_deps.sh) and
-# stores them in the Actions cache; build jobs only restore that cache, so
-# the secrets are needed once per cache key, not in every job.
+# The generated recompiled tree (src/game/recomp/gen) is not distributed with
+# the repository: it is a copyrighted derivative of the game. The `deps` job
+# downloads it from WebDAV (secrets WEBDAV_URL / WEBDAV_USER / WEBDAV_PASS,
+# see tools/ci_deps.sh) and stores it in the Actions cache; build jobs only
+# restore that cache, so the secrets are needed once per cache key, not in
+# every job.
+#
+# No game data (assets/) is needed or packaged: APK, .app and the Linux tar.gz
+# contain only the port. The user imports the game files at first run (see
+# docs/BUILD-MOBILE.md).
 # =============================================================================
 name: ci
 
@@ -36,28 +40,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Restore game data + generated sources from cache
+      - name: Restore generated sources from cache
         id: cache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            assets
-            src/game/recomp/gen
+          path: src/game/recomp/gen
           key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
-      - name: Fetch game data + generated sources (WebDAV)
+      - name: Fetch generated sources (WebDAV)
         if: steps.cache.outputs.cache-hit != 'true'
         env:
           WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
           WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
           WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
         run: bash tools/ci_deps.sh
-      - name: Save game data + generated sources to cache
+      - name: Save generated sources to cache
         if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: |
-            assets
-            src/game/recomp/gen
+          path: src/game/recomp/gen
           key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
 
   linux:
@@ -66,12 +66,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Restore game data + generated sources
+      - name: Restore generated sources
         uses: actions/cache/restore@v4
         with:
-          path: |
-            assets
-            src/game/recomp/gen
+          path: src/game/recomp/gen
           key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
           fail-on-cache-miss: true
       - name: Install dependencies
@@ -92,12 +90,11 @@ jobs:
           GL=$(command -v glslang || command -v glslangValidator)
           echo "glslang: $GL"
           MZ_GLSLANG="$GL" timeout 120 ./test_vk_offscreen
-      - name: Package desktop build with game data
+      - name: "Package desktop build (no game data; imported by the user)"
         run: |
           stage=montezuma-linux-x86_64
           mkdir -p "$stage"
           cp build-ci/montezuma "$stage/"
-          cp -R assets "$stage/assets"
           cp tools/run-game-linux.sh "$stage/run-game.sh"
           chmod +x "$stage/run-game.sh" "$stage/montezuma"
           tar -czf montezuma-linux-x86_64.tar.gz "$stage"
@@ -163,8 +160,7 @@ jobs:
         run: |
           bash tools/build_android.sh --native-only -j2 \
             --ndk "$NDK_DIR" \
-            --sdl-dir "$PWD/build/android-deps/prefix" \
-            --game-dir "$PWD/assets"
+            --sdl-dir "$PWD/build/android-deps/prefix"
           file build/android-game/libmain.so
       - uses: actions/upload-artifact@v4
         with:
@@ -175,8 +171,7 @@ jobs:
         run: |
           bash tools/build_android.sh -j2 \
             --ndk "$NDK_DIR" \
-            --sdl-dir "$PWD/build/android-deps/prefix" \
-            --game-dir "$PWD/assets"
+            --sdl-dir "$PWD/build/android-deps/prefix"
       - uses: actions/upload-artifact@v4
         with:
           name: apk-debug
@@ -229,9 +224,8 @@ jobs:
           test -n "$APP" || { echo "no montezuma.app under build-ios"; exit 1; }
           echo "APP=$APP" >> "$GITHUB_ENV"
           ls -la "$APP"
-      - name: Package app with game data
+      - name: "Package unsigned app (no game data; imported by the user)"
         run: |
-          cp -R assets "$APP/game"
           ditto -c -k --keepParent "$APP" Montezuma-ios-unsigned.zip
       - uses: actions/upload-artifact@v4
         with:
@@ -266,10 +260,9 @@ jobs:
           body: |
             The Treasures of Montezuma 静态重编译移植（预览构建）。
 
-            - `Montezuma-android-arm64-debug.apk` — Android arm64-v8a，debug 签名，可直接安装；首次启动把内置的 game/ 解包到应用私有目录。
-            - `Montezuma-ios-unsigned.zip` — iOS arm64 未签名 `montezuma.app`（含 game/），需自行签名后安装。
-            - `montezuma-linux-x86_64.tar.gz` — Linux x86_64 桌面版（`montezuma` + `assets/` + `run-game.sh`），运行需要 SDL2 与 Vulkan 1.0 loader。
+            - `Montezuma-android-arm64-debug.apk` — Android arm64-v8a，debug 签名，可直接安装。APK **不含游戏数据**：首次启动会弹出文件夹选择器，请选择包含 `TheTreasuresofMontezuma.exe` 的文件夹（Data、Music、bass.dll 与它同目录），应用会把它复制到自己的私有目录；也可以提前用 `adb push` 放到 `Android/data/org.montezuma.recomp/files/game/`。
+            - `Montezuma-ios-unsigned.zip` — iOS arm64 未签名 `montezuma.app`，**不含游戏数据**，需自行签名后安装。通过“文件”App（或 Finder 文件共享）把游戏文件放进本应用的 Documents（`Documents/`、`Documents/game/` 或 `Documents/<文件夹>/`）后启动。
+            - `montezuma-linux-x86_64.tar.gz` — Linux x86_64 桌面版（`montezuma` + `run-game.sh`，**不含游戏数据**）：`./run-game.sh <游戏目录>`（目录内含 TheTreasuresofMontezuma.exe、Data/、Music/、bass.dll）；运行需要 SDL2 与 Vulkan 1.0 loader。
             - `SHA256SUMS.txt` — 以上文件的校验和。
 
-            仓库不含任何游戏文件：构建时由 Actions 从 WebDAV 拉取并缓存在 Actions cache。
-            安装包/压缩包内含游戏资源，仅供合法持有原版游戏者个人使用。
+            仓库与所有产物均不含任何游戏文件，请自备合法持有的原版游戏副本导入。

@@ -139,6 +139,21 @@ int main(int argc, char **argv) {
      * which is finer: it shows arguments and results. */
     if (getenv("HLE_TRACE")) win32hle_trace = 1;
 
+    /* Resolve the game EXE before opening any window.  Desktop returns
+     * argv[1] unchanged; Android/iOS ship no game data, so the first run asks
+     * the user to import it (Android: system folder picker, which pauses the
+     * activity -- doing this before the SDL window / Vulkan surface exists
+     * avoids having to recreate the surface afterwards). */
+    const char *game_exe;
+    {
+        const char *exe = mz_platform_game_exe(argc > 1 ? argv[1] : NULL);
+        if (!exe) {
+            fprintf(stderr, "[montezuma] no game data (see docs/BUILD-MOBILE.md)\n");
+            return 1;
+        }
+        game_exe = exe;
+    }
+
     /* Interactive window, opened by default. Requiring SDL_VIDEODRIVER to be
      * set was wrong: on a desktop it is *unset* and SDL picks x11/wayland by
      * itself, so no window was ever created. The shim still rendered into the
@@ -173,14 +188,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Desktop: argv[1] is the EXE of the installed game.  Android/iOS: the
-     * data lives read-only inside the APK / app bundle and is copied to a
-     * writable directory on first use (the game writes saves next to it). */
     {
-        const char *exe = mz_platform_game_exe(argc > 1 ? argv[1] : NULL);
+        const char *exe = game_exe;
         const char *permissive;
         int rc;
-        if (!exe) {
+        if (!exe || !*exe) {
             fprintf(stderr, "[montezuma] no game data (see docs/BUILD-MOBILE.md)\n");
             return 1;
         }

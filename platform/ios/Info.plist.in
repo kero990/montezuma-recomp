@@ -33,7 +33,9 @@
 	<!-- external mice / trackpads on iPad -->
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
-	<!-- the game data copied to Documents/game is visible in the Files app -->
+	<!-- Documents is visible in the Files app and via Finder/iTunes file
+	     sharing: the user imports the game files there (no game data is
+	     bundled in the app).  See src/mz_platform.c. -->
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

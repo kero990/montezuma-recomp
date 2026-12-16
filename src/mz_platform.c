@@ -1,10 +1,23 @@
 /*
  * mz_platform.c - see mz_platform.h.
  *
- * The copy is deliberately dumb: recursive copy, no versioning.  A first-run
- * marker would have to change whenever the game data changes; the presence of
- * the EXE in the writable copy is enough to tell "unpacked" from "not yet",
- * and deleting the app's data re-triggers the copy.
+ * Mobile builds ship NO game data.  The user imports it once:
+ *
+ *   Android: on first launch the app asks for the folder that contains
+ *            TheTreasuresofMontezuma.exe with the system document tree picker
+ *            (GameImporter.java) and copies it to
+ *            <external files dir>/game/ (= Android/data/<pkg>/files/game).
+ *            That directory is writable and can also be filled by hand with
+ *            adb push / a file manager, which is checked before prompting.
+ *   iOS:     the app's Documents folder is visible in the Files app
+ *            (UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace).  The
+ *            user copies the game there (Documents/ or Documents/game/ or
+ *            Documents/<folder>/) and the launcher boots it in place.
+ *
+ * Both also accept data bundled inside the APK / app bundle (assets/game,
+ * <bundle>/game) for developer builds; the CI / release builds do not bundle
+ * anything.  A one-level subdirectory is searched too, because users often
+ * pick/copy the parent folder instead of the folder holding the EXE.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -44,10 +57,41 @@ static int mkdir_p(const char *path) {
     return 0;
 }
 
+/* Look for the EXE in `dir` and, failing that, in an immediate subdirectory
+ * (the user picked/copied the parent folder).  On success copies the full
+ * path of the EXE into `out` and returns 1. */
+static int find_exe_in(const char *dir, char *out, size_t outsz) {
+    char p[1400];
+    DIR *d;
+    struct dirent *de;
+    if (!dir || !*dir) return 0;
+    if (snprintf(p, sizeof p, "%s/TheTreasuresofMontezuma.exe", dir) >= (int)sizeof p)
+        return 0;
+    if (access(p, R_OK) == 0) {
+        if (out) snprintf(out, outsz, "%s", p);
+        return 1;
+    }
+    d = opendir(dir);
+    if (!d) return 0;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (snprintf(p, sizeof p, "%s/%s/TheTreasuresofMontezuma.exe",
+                     dir, de->d_name) >= (int)sizeof p)
+            continue;
+        if (access(p, R_OK) == 0) {
+            closedir(d);
+            if (out) snprintf(out, outsz, "%s", p);
+            return 1;
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
 #endif /* mobile */
 
 /* ======================================================================== */
-/* Android: assets/game -> <internal storage>/game                          */
+/* Android: user import -> <external files>/game (or <internal>/game)       */
 /* ======================================================================== */
 #if defined(__ANDROID__)
 
@@ -58,6 +102,16 @@ static int mkdir_p(const char *path) {
 #include <android/asset_manager_jni.h>
 #include <android/log.h>
 
+/* GameImporter states, see platform/android/.../GameImporter.java */
+enum {
+    GI_IDLE = 0,
+    GI_RUNNING = 1,
+    GI_DONE = 2,
+    GI_FAILED = 3,
+    GI_CANCELLED = 4
+};
+
+/* --- developer fallback: unpack assets/game embedded in the APK ---------- */
 static int asset_copy_file(AAssetManager *mgr, const char *asset_path,
                            const char *dst_path) {
     AAsset *a = AAssetManager_open(mgr, asset_path, AASSET_MODE_STREAMING);
@@ -102,22 +156,89 @@ static int asset_copy_dir(AAssetManager *mgr, const char *asset_dir,
     return 0;
 }
 
+static int asset_has_game(AAssetManager *mgr) {
+    AAssetDir *d = AAssetManager_openDir(mgr, "game");
+    const char *name;
+    int has = 0;
+    if (!d) return 0;
+    while ((name = AAssetDir_getNextFileName(d)) != NULL) {
+        if (strcmp(name, ".") && strcmp(name, "..")) { has = 1; break; }
+    }
+    AAssetDir_close(d);
+    return has;
+}
+
+/* --- Java bridge (SDLActivity.requestGameImport / gameImportState) -------- */
+static int gi_request(JNIEnv *env, jobject activity) {
+    jclass cls = (*env)->GetObjectClass(env, activity);
+    jmethodID mid;
+    if (!cls) return -1;
+    mid = (*env)->GetStaticMethodID(env, cls, "requestGameImport", "()V");
+    if (!mid) {
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, cls);
+        return -1;
+    }
+    (*env)->CallStaticVoidMethod(env, cls, mid);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, cls);
+        return -1;
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    return 0;
+}
+
+/* Block the SDL thread (not the UI thread) until the import finishes, fails,
+ * is cancelled, or the timeout (ms) expires.  Returns the final state. */
+static int gi_wait(JNIEnv *env, jobject activity, int timeout_ms) {
+    jclass cls = (*env)->GetObjectClass(env, activity);
+    jmethodID mid;
+    int waited = 0, st = GI_IDLE;
+    if (!cls) return GI_FAILED;
+    mid = (*env)->GetStaticMethodID(env, cls, "gameImportState", "()I");
+    if (!mid) {
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, cls);
+        return GI_FAILED;
+    }
+    while (waited < timeout_ms) {
+        st = (int)(*env)->CallStaticIntMethod(env, cls, mid);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            st = GI_FAILED;
+            break;
+        }
+        if (st == GI_DONE || st == GI_FAILED || st == GI_CANCELLED) break;
+        usleep(100000);
+        waited += 100;
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    return st;
+}
+
+static int find_game(const char *store, char *out, size_t outsz) {
+    char dir[1200];
+    if (!store || !*store) return 0;
+    if (snprintf(dir, sizeof dir, "%s/game", store) >= (int)sizeof dir) return 0;
+    return find_exe_in(dir, out, outsz);
+}
+
 const char *mz_platform_game_exe(const char *arg) {
-    static char dir[1024], exe[1200];
-    const char *store;
+    static char exe[1400];
+    const char *ext, *intl;
     JNIEnv *env;
     jobject activity;
     AAssetManager *mgr;
     (void)arg;                               /* Android has no usable argv path */
-    store = SDL_AndroidGetInternalStoragePath();
-    if (!store || !*store) {
-        fprintf(stderr, "[platform] SDL_AndroidGetInternalStoragePath failed\n");
-        return NULL;
-    }
-    if (snprintf(dir, sizeof dir, "%s/game", store) >= (int)sizeof dir ||
-        snprintf(exe, sizeof exe, "%s/TheTreasuresofMontezuma.exe", dir) >= (int)sizeof exe)
-        return NULL;
-    if (access(exe, R_OK) == 0) return exe;   /* already unpacked */
+    ext = SDL_AndroidGetExternalStoragePath();
+    intl = SDL_AndroidGetInternalStoragePath();
+
+    /* 1. already imported (or pushed by hand) into the app's own dirs */
+    if (find_game(ext, exe, sizeof exe) || find_game(intl, exe, sizeof exe))
+        return exe;
+
     env = (JNIEnv *)SDL_AndroidGetJNIEnv();
     activity = (jobject)SDL_AndroidGetActivity();
     if (!env || !activity) {
@@ -125,27 +246,58 @@ const char *mz_platform_game_exe(const char *arg) {
         return NULL;
     }
     mgr = AAssetManager_fromJava(env, activity);
-    if (!mgr) {
-        fprintf(stderr, "[platform] no asset manager\n");
+
+    /* 2. developer fallback: assets/game embedded in the APK (never in a
+     *    release build; handy when testing without the picker). */
+    if (mgr && asset_has_game(mgr)) {
+        char dir[1200];
+        if (intl && snprintf(dir, sizeof dir, "%s/game", intl) < (int)sizeof dir) {
+            __android_log_print(ANDROID_LOG_INFO, "montezuma",
+                                "unpacking assets/game to %s", dir);
+            asset_copy_dir(mgr, "game", dir);
+            if (find_game(intl, exe, sizeof exe)) return exe;
+        }
+    }
+
+    /* 3. first run: ask the user to pick the game folder; GameImporter copies
+     *    it to <external files>/game/ and reports progress through getState(). */
+    __android_log_print(ANDROID_LOG_INFO, "montezuma",
+                        "no game data yet, requesting import (ext=%s)",
+                        ext ? ext : "(null)");
+    if (gi_request(env, activity) != 0) {
+        fprintf(stderr, "[platform] cannot start the import dialog\n");
         return NULL;
     }
-    __android_log_print(ANDROID_LOG_INFO, "montezuma", "unpacking assets/game to %s", dir);
-    if (asset_copy_dir(mgr, "game", dir) != 0 || access(exe, R_OK) != 0) {
-        fprintf(stderr, "[platform] unpacking assets/game failed\n");
+    {
+        int st = gi_wait(env, activity, 30 * 60 * 1000);
+        if (st == GI_DONE) {
+            if (find_game(ext, exe, sizeof exe) || find_game(intl, exe, sizeof exe)) {
+                __android_log_print(ANDROID_LOG_INFO, "montezuma",
+                                    "game data ready: %s", exe);
+                return exe;
+            }
+            fprintf(stderr, "[platform] import finished but the EXE is missing\n");
+            return NULL;
+        }
+        if (st == GI_CANCELLED)
+            __android_log_print(ANDROID_LOG_INFO, "montezuma", "import cancelled");
+        else if (st == GI_FAILED)
+            __android_log_print(ANDROID_LOG_ERROR, "montezuma", "import failed");
+        else
+            __android_log_print(ANDROID_LOG_ERROR, "montezuma", "import timed out");
         return NULL;
     }
-    __android_log_print(ANDROID_LOG_INFO, "montezuma", "game data ready at %s", dir);
-    return exe;
 }
 
 #endif /* __ANDROID__ */
 
 /* ======================================================================== */
-/* iOS: <bundle>/game -> <Documents>/game                                   */
+/* iOS: user import -> <Documents> (Files app) ; bundle/game fallback       */
 /* ======================================================================== */
 #if defined(MZ_IOS)
 
 #include <SDL2/SDL_filesystem.h>
+#include <SDL2/SDL_messagebox.h>
 
 static int copy_tree(const char *src, const char *dst) {
     struct stat st;
@@ -190,37 +342,50 @@ static int copy_tree(const char *src, const char *dst) {
 }
 
 const char *mz_platform_game_exe(const char *arg) {
-    static char exe[1200];
-    const char *base;
-    char *pref;
-    char dst[1024], src[1024];
-    struct stat st;
+    static char exe[1400];
+    const char *home;
+    char docs[1024];
     if (arg && *arg) return arg;             /* an explicit path wins */
-    base = SDL_GetBasePath();                /* .../Montezuma.app/ */
-    pref = SDL_GetPrefPath("Montezuma", "Montezuma");   /* Documents/... */
-    if (!base || !pref) {
-        if (pref) SDL_free(pref);
-        if (base) SDL_free((void *)base);
+    home = getenv("HOME");                   /* sandbox root on iOS */
+    if (!home || !*home ||
+        snprintf(docs, sizeof docs, "%s/Documents", home) >= (int)sizeof docs) {
+        fprintf(stderr, "[platform] cannot locate the Documents directory\n");
         return NULL;
     }
-    if (snprintf(dst, sizeof dst, "%sgame", pref) >= (int)sizeof dst ||
-        snprintf(exe, sizeof exe, "%s/TheTreasuresofMontezuma.exe", dst) >= (int)sizeof exe ||
-        snprintf(src, sizeof src, "%sgame", base) >= (int)sizeof src) {
-        SDL_free(pref);
-        SDL_free((void *)base);
-        return NULL;
-    }
-    if (stat(exe, &st) != 0) {
-        if (mkdir_p(dst) != 0 || copy_tree(src, dst) != 0 || stat(exe, &st) != 0) {
-            fprintf(stderr, "[platform] copying bundled game data failed\n");
-            SDL_free(pref);
+
+    /* 1. imported by the user: Documents/, Documents/game/ or Documents/<dir>/
+     *    (all visible in the Files app, see Info.plist) */
+    if (find_exe_in(docs, exe, sizeof exe)) return exe;
+
+    /* 2. developer fallback: game data bundled in the app (never in release) */
+    {
+        const char *base = SDL_GetBasePath();   /* .../montezuma.app/ */
+        if (base) {
+            char src[1024], dst[1024];
+            if (snprintf(src, sizeof src, "%sgame", base) < (int)sizeof src &&
+                snprintf(dst, sizeof dst, "%s/game", docs) < (int)sizeof dst &&
+                access(src, F_OK) == 0) {
+                if (mkdir_p(dst) == 0 && copy_tree(src, dst) == 0 &&
+                    find_exe_in(dst, exe, sizeof exe)) {
+                    SDL_free((void *)base);
+                    return exe;
+                }
+            }
             SDL_free((void *)base);
-            return NULL;
         }
     }
-    SDL_free(pref);
-    SDL_free((void *)base);
-    return exe;
+
+    /* 3. nothing there: tell the user how to import it */
+    fprintf(stderr, "[platform] no game data in %s\n", docs);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,
+        "需要导入游戏文件",
+        "请通过“文件”App（或电脑上的 Finder / iTunes 文件共享）把原版游戏文件放进本应用的"
+        "“我的 iPhone > Montezuma”文件夹（即 Documents）：\n\n"
+        "TheTreasuresofMontezuma.exe、Data、Music、bass.dll 放在 Documents 或 "
+        "Documents/game 下均可。\n\n"
+        "放好后重新打开应用。",
+        NULL);
+    return NULL;
 }
 
 #endif /* MZ_IOS */

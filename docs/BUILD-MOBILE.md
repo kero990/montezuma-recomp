@@ -8,8 +8,8 @@
 
 | 平台 | 状态 | 说明 |
 |---|---|---|
-| Android arm64-v8a | **已跑通**：本机（WSL1 + NDK r27c）与 GitHub Actions 都编译链接出 `libmain.so`；Actions 上 Gradle 打出 debug APK（artifact `apk-debug`） | `platform/android/` 壳、清单、资源、`tools/build_*.sh` 已就绪；Gradle 只打包（不调 NDK/CMake） |
-| iOS arm64 | **已跑通**：GitHub Actions `macos-latest`（Xcode 26.6）编出无签名 `montezuma.app` 并打包（artifact `ios-app-unsigned`） | 需要 Mac + Xcode + iOS 版 SDL2 静态库 + MoltenVK；真机运行未验证 |
+| Android arm64-v8a | **已跑通**：本机（WSL1 + NDK r27c）与 GitHub Actions 都编译链接出 `libmain.so`；Actions 上 Gradle 打出 debug APK（artifact `apk-debug`） | APK **不含游戏数据**：首次启动弹出系统文件夹选择器，用户导入后复制到应用私有目录（`GameImporter.java`）；Gradle 只打包（不调 NDK/CMake） |
+| iOS arm64 | **已跑通**：GitHub Actions `macos-latest`（Xcode 26.6）编出无签名 `montezuma.app` 并打包（artifact `ios-app-unsigned`） | 应用包**不含游戏数据**：用户通过“文件”App / Finder 文件共享把游戏放进 Documents；需要 Mac + Xcode + iOS 版 SDL2 静态库 + MoltenVK；真机运行未验证 |
 | Linux 桌面 | 既有路径不变 | Android/iOS 的改动全部在 `#if ANDROID/APPLE/MZ_IOS` 或 `mz_platform.c` 末尾；CI 里用 lavapipe 跑 `test_vk_offscreen` |
 
 ## 代码层面已经做了的适配
@@ -27,11 +27,24 @@
   `mz_vk.c` 增加了 `VK_KHR_android_surface` / `VK_EXT_metal_surface` 扩展候选；
   iOS 没有 loader 可 `dlopen`，用 `MONTEZUMA_VK_LINKED=ON` + `MONTEZUMA_VK_LIB=libMoltenVK.a`，
   `vkGetInstanceProcAddr` 直接取自静态库（iOS 下 CMake 强制打开 LINKED）。
-- **资源/路径**（`src/mz_platform.c`，`src/main.c` 启动时调用）
+- **资源/路径：用户导入模式**（`src/mz_platform.c`，在打开任何窗口之前调用）
+  移动端安装包**不内置任何游戏数据**（版权受限、体积大），首次运行由用户导入一次：
   - 桌面：`argv[1]` 原样返回。
-  - Android：`assets/game/` 首次启动解包到 `SDL_AndroidGetInternalStoragePath()/game/`
-    （AAssetManager 递归拷贝），之后 EXE 路径固定指向那里；删除应用数据即重新解包。
-  - iOS：`montezuma.app/game/` 首次启动拷贝到 `SDL_GetPrefPath()` 下（Documents 里的可写目录）。
+  - Android：依次检查 `SDL_AndroidGetExternalStoragePath()/game/`（即
+    `Android/data/org.montezuma.recomp/files/game/`，可用 `adb push` 手动放入）与
+    `SDL_AndroidGetInternalStoragePath()/game/`，都没有时通过 JNI 调
+    `SDLActivity.requestGameImport()`：弹说明对话框 → 系统目录选择器
+    （`ACTION_OPEN_DOCUMENT_TREE`）→ `GameImporter.java` 在后台线程递归拷贝到
+    `<external files>/game/`（先写 `game.import` 再改名，带 Toast 提示）。
+    native 侧轮询 `GameImporter.getState()` 等待完成；取消则退出。EXE 允许在
+    `game/` 或 `game/<子目录>/`（用户选到上一级文件夹的情况）。
+  - iOS：检查 `$HOME/Documents/`、`Documents/game/` 及一层子目录（用户把游戏文件
+    放进“文件”App 里本应用的 Documents 即可，原地读写，存档也写在那里）；
+    找不到时用 `SDL_ShowSimpleMessageBox` 显示中文导入说明。注意 SDL2 的
+    `SDL_GetPrefPath()` 在 iOS 返回的是 `Library/Application Support/...`（Files
+    App 不可见），所以这里直接用 `HOME/Documents`。
+  - 两者都保留 `assets/game` / `<bundle>/game` 的打包回退（供开发者自测），
+    但 CI 与正式产物不会打包它。
   - 移动端 `argc < 2` 不再报 usage。
 - **崩溃栈**：Android 无 `execinfo.h`，`crash_trace.c` 在 `__ANDROID__` 下输出占位信息。
 - **SDL 栈**（`cmake/PlatformSDL.cmake`）：`ANDROID OR APPLE` 时从 `MONTEZUMA_SDL2_DIR`
@@ -47,7 +60,7 @@
 | NDK | r27c（clang 18.0.3），`ANDROID_NDK_HOME` 或 `--ndk` |
 | CMake | ≥ 3.20 |
 | SDL 前缀 | `tools/build_sdl_android.sh` 一键构建 SDL2 2.30.11 + freetype 2.13.3 + SDL2_ttf 2.22.0（arm64-v8a，API 24） |
-| 游戏文件 | 同桌面（`docs/GAME_DATA.md`），默认取仓库根 `assets/` |
+| 游戏文件 | **构建 APK 不需要**（不打包）；真机首次启动时由用户导入（同桌面布局：`TheTreasuresofMontezuma.exe`、`Data/`、`Music/`、`bass.dll`） |
 | APK 打包（可选） | JDK 17 + Android SDK（`platforms;android-34`、`build-tools;34.0.0`） |
 
 ### 一键流程
@@ -71,11 +84,11 @@ bash tools/build_android.sh --sdl-dir build/android-deps/prefix -j2
    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DMONTEZUMA_SDL2_DIR=...`
    构建 `libmain.so`；
 2. 把 `libmain.so`、`libSDL2.so`、`libSDL2_ttf.so` 拷进
-   `platform/android/app/src/main/jniLibs/arm64-v8a/`，把 `TheTreasuresofMontezuma.exe`、
-   `bass.dll`、`Data/`、`Music/` 拷进 `src/main/assets/game/`（这些都在 `.gitignore` 里）；
+   `platform/android/app/src/main/jniLibs/arm64-v8a/`（并清掉旧脚本可能留下的
+   `src/main/assets/game/`）；**不拷贝任何游戏数据**；
 3. 写 `platform/android/local.properties`（只有 `sdk.dir`，不入库），然后
-   `sh ./gradlew --no-daemon assembleDebug`。Gradle **不调用 NDK/CMake**：`app/build.gradle`
-   把步骤 2 暂存好的 `libmain.so`、`libSDL2*.so` 和 `assets/game/` 原样打进 APK，
+   `bash ./gradlew --no-daemon assembleDebug`。Gradle **不调用 NDK/CMake**：`app/build.gradle`
+   把步骤 2 暂存好的 `libmain.so`、`libSDL2*.so` 原样打进 APK，
    所以 AGP 版本与 NDK 版本互相独立。
 
 ### APK 里的启动链路
@@ -85,7 +98,9 @@ SDLActivity (Java, org.libsdl.app)
   -> System.loadLibrary("SDL2")    libSDL2.so
   -> System.loadLibrary("main")    libmain.so
   -> dlsym("SDL_main")             main.c 的 main()
-  -> mz_platform_game_exe()        首次解包 assets/game -> /data/data/org.montezuma.recomp/files/game
+  -> mz_platform_game_exe()        检查 <external>/game；没有则弹导入对话框 +
+                                   目录选择器 -> GameImporter 拷到
+                                   Android/data/org.montezuma.recomp/files/game/
   -> recomp_host_boot(exe)         与桌面同一套 HLE + Vulkan
 ```
 
@@ -114,19 +129,24 @@ SDLActivity (Java, org.libsdl.app)
   - 多点触控/手势（右键 = 双指或长按）目前没有单独处理；
   - 软键盘/文本输入（角色名等）未接 `SDL_StartTextInput`。
 - **其他已知限制**：APK 签名/图标仍是 SDL 模板默认的 `ic_launcher.png`，发布需自备
-  keystore；首次启动解包是纯文件拷贝，没有进度条（几百 MB 数据在低端机可能几秒到十几秒）。
+  keystore；首次导入是 Java 侧后台线程拷贝，只有开始/完成/失败 Toast，没有百分比进度条
+  （几百 MB 数据在低端机可能几秒到几十秒）；导入期间不要退出应用。
+- **导入入口**：`GameImporter.java` 使用系统 `ACTION_OPEN_DOCUMENT_TREE`，无需任何
+  存储权限；用户也可以把游戏文件直接放到 `Android/data/org.montezuma.recomp/files/game/`
+  （`adb push` 或 Android 10 及以下的文件管理器），启动时会直接识别、不再弹选择器。
 
 ## GitHub Actions（公开仓库 + 公开 Release）
 
 仓库公开，但**不含任何游戏文件**（`assets/` 与 `src/game/recomp/gen/` 被 `.gitignore`
-排除）。`.github/workflows/ci.yml` 在 GitHub 托管 runner 上跑：
+排除）。`.github/workflows/ci.yml` 在 GitHub 托管 runner 上跑；CI 只需要生成代码树，
+三平台产物都不含游戏数据：
 
 | job | runner | 做什么 |
 |---|---|---|
-| `deps` | ubuntu-latest | 从 WebDAV 拉取 `gen.tar.gz` + `game.tar.gz` 并存入 Actions cache（命中则跳过） |
-| `linux` | ubuntu-latest | 恢复 cache；装 `libsdl2-dev` 等，`-DMONTEZUMA_VK=ON` 全量构建 + lavapipe 跑 `test_vk_offscreen`；打包 `montezuma-linux-x86_64.tar.gz` |
-| `android` | ubuntu-latest | 恢复 cache；JDK 17 / SDK 34 / NDK r27c，编 `libmain.so` + `assembleDebug` APK |
-| `ios` | macos-latest | 恢复 cache；`build_sdl_ios.sh` 编静态 SDL，MoltenVK 1.4.2 静态库，Xcode 无签名编 `montezuma.app` 并附上 `game/` |
+| `deps` | ubuntu-latest | 从 WebDAV 拉取 `gen.tar.gz` 并存入 Actions cache（命中则跳过） |
+| `linux` | ubuntu-latest | 恢复 cache；装 `libsdl2-dev` 等，`-DMONTEZUMA_VK=ON` 全量构建 + lavapipe 跑 `test_vk_offscreen`；打包 `montezuma-linux-x86_64.tar.gz`（`montezuma` + `run-game.sh`，不含游戏数据） |
+| `android` | ubuntu-latest | 恢复 cache；JDK 17 / SDK 34 / NDK r27c，编 `libmain.so` + `assembleDebug` APK（不含游戏数据） |
+| `ios` | macos-latest | 恢复 cache；`build_sdl_ios.sh` 编静态 SDL，MoltenVK 1.4.2 静态库，Xcode 无签名编 `montezuma.app`（不含游戏数据） |
 | `release` | ubuntu-latest | 仅 `v*` tag：汇总三平台产物，发公开 GitHub Release（APK / iOS zip / Linux tar.gz / `SHA256SUMS.txt`） |
 
 ### 不入库的输入：WebDAV + Actions cache
@@ -135,21 +155,21 @@ SDLActivity (Java, org.libsdl.app)
 
 | secret | 含义 |
 |---|---|
-| `WEBDAV_URL` | 存放 `gen.tar.gz` 和 `game.tar.gz` 的 WebDAV 目录，如 `https://host/dav/montezuma` |
+| `WEBDAV_URL` | 存放 `gen.tar.gz` 的 WebDAV 目录，如 `https://host/dav/montezuma` |
 | `WEBDAV_USER` / `WEBDAV_PASS` | HTTP Basic 认证，可留空 |
 
-在生成过代码、放好游戏文件的机器上（仓库根目录）打包并上传到该目录：
+在生成过代码的机器上（仓库根目录）打包并上传到该目录：
 
 ```sh
-tar -czf gen.tar.gz  -C . src/game/recomp/gen
-tar -czf game.tar.gz -C . assets
+tar -czf gen.tar.gz -C . src/game/recomp/gen
 ```
 
-两个压缩包内路径都相对仓库根（`src/game/recomp/gen/...`、`assets/...`），
-`tools/ci_deps.sh` 下载后直接解到仓库根。`deps` job 只在 cache 未命中时访问
-WebDAV，成功后以 `mz-deps-<MANIFEST.sha256 哈希>` 存入 Actions cache；
-`linux`/`android`/`ios` 只恢复 cache（`fail-on-cache-miss: true`），所以 secrets
-只在冷缓存时需要。本地已有文件时脚本直接跳过（`--check` 输出 `ready=true`）。
+压缩包内路径相对仓库根（`src/game/recomp/gen/...`），`tools/ci_deps.sh` 下载后
+直接解到仓库根。`game.tar.gz` 已不再需要（CI 不打包游戏数据，可留在 WebDAV 不管）。
+`deps` job 只在 cache 未命中时访问 WebDAV，成功后以
+`mz-deps-<MANIFEST.sha256 哈希>` 存入 Actions cache；`linux`/`android`/`ios` 只恢复
+cache（`fail-on-cache-miss: true`），所以 secrets 只在冷缓存时需要。本地已有文件时
+脚本直接跳过（`--check` 输出 `ready=true`）。
 
 ### 触发与发布
 
@@ -160,8 +180,8 @@ WebDAV，成功后以 `mz-deps-<MANIFEST.sha256 哈希>` 存入 Actions cache；
   Actions → General → Workflow permissions → Read and write）。
 - 国内下载 Release 资产可走镜像：
   `https://ghfast.top/https://github.com/kero990/montezuma-recomp/releases/download/<tag>/<file>`
-- 注意 APK / iOS 包内嵌了 `game/`（`assets/`），Linux 包也带 `assets/`：仅供合法持有
-  原版游戏者个人使用。
+- 三平台产物都**不含游戏数据**：Android 首次启动导入、iOS 放进 Documents、Linux
+  `./run-game.sh <游戏目录>`；用户需自备合法持有的原版游戏文件。
 
 ## iOS 构建（需 Mac，Actions 上已跑通）
 
@@ -186,8 +206,10 @@ cmake -S . -B build-ios -G Xcode \
 cmake --build build-ios --config Release -- \
   -sdk iphoneos -destination 'generic/platform=iOS' \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
-#  产物 build-ios/Release-iphoneos/montezuma.app；把游戏文件拷成 montezuma.app/game/
-#  （Info.plist 已开 UIFileSharingEnabled，首次启动再拷到 Documents）
+#  产物 build-ios/Release-iphoneos/montezuma.app（不含游戏数据）
+#  安装并签名后，把游戏文件（TheTreasuresofMontezuma.exe、Data/、Music/、bass.dll）
+#  通过“文件”App 或 Finder/iTunes 文件共享放进本应用的 Documents（或 Documents/game/）
+#  （Info.plist 已开 UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace）
 ```
 
 - `CMakeLists.txt` 在 `IOS` 下设 `MACOSX_BUNDLE`、`platform/ios/Info.plist.in`、`MZ_IOS=1`、

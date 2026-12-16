@@ -1791,6 +1791,22 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         nativePermissionResult(requestCode, result);
     }
 
+    /* --- first-run game data import (GameImporter.java) -------------------
+     * Called from native code (src/mz_platform.c) through JNI. */
+    public static void requestGameImport() {
+        GameImporter.requestImport(mSingleton);
+    }
+
+    public static int gameImportState() {
+        return GameImporter.getState();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (GameImporter.onActivityResult(requestCode, resultCode, data)) return;
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
     /**
      * This method is called by SDL using JNI.
      */

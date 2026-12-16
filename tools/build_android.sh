@@ -7,18 +7,21 @@
 #   --native-only   only build libmain.so with the NDK's CMake toolchain
 #                   (no Android SDK / JDK / Gradle needed; this is the path
 #                   that can be run anywhere, including in WSL)
-#   (default)       native build + stage jniLibs/assets + ./gradlew assembleDebug
+#   (default)       native build + stage jniLibs + ./gradlew assembleDebug
 #                   -> app/build/outputs/apk/debug/app-debug.apk
 #                   needs JDK 17 and an Android SDK (platform 34, build-tools 34)
 #
+# The APK contains NO game data (copyrighted and large): on first launch the
+# app asks the user to pick the folder with TheTreasuresofMontezuma.exe and
+# copies it into its private external files dir (see docs/BUILD-MOBILE.md).
+#
 # Usage:
-#   tools/build_android.sh [--game-dir DIR] [--sdl-dir DIR] [--ndk DIR]
+#   tools/build_android.sh [--sdl-dir DIR] [--ndk DIR]
 #                          [--jobs N] [--native-only] [--clean] [--release]
 #
 # Environment:
 #   ANDROID_NDK_HOME / ANDROID_NDK_ROOT    NDK r27c
 #   MONTEZUMA_SDL2_DIR                     prebuilt SDL prefix (tools/build_sdl_android.sh)
-#   MONTEZUMA_GAME_DIR                     game dir (default: <repo>/assets)
 #   ANDROID_HOME / ANDROID_SDK_ROOT        Android SDK (Gradle path only)
 #   MONTEZUMA_ANDROID_BUILD                native build dir (default build/android-game)
 # =============================================================================
@@ -28,7 +31,6 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-/opt/android/android-ndk-r27c}}"
 SDL_DIR="${MONTEZUMA_SDL2_DIR:-$ROOT/build/android-deps/prefix}"
-GAME_DIR="${MONTEZUMA_GAME_DIR:-$ROOT/assets}"
 BUILD="${MONTEZUMA_ANDROID_BUILD:-$ROOT/build/android-game}"
 API=24
 JOBS=2
@@ -40,13 +42,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --ndk)         NDK="$2"; shift 2 ;;
         --sdl-dir)     SDL_DIR="$2"; shift 2 ;;
-        --game-dir)    GAME_DIR="$2"; shift 2 ;;
         --jobs|-j)     JOBS="$2"; shift 2 ;;
         -j[0-9]*)      JOBS="${1#-j}"; shift ;;
         --native-only) NATIVE_ONLY=1; shift ;;
         --clean)       CLEAN=1; shift ;;
         --release)     GRADLE_TASK=assembleRelease; shift ;;
-        -h|--help)     sed -n '2,25p' "$0"; exit 0 ;;
+        -h|--help)     sed -n '2,27p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -56,12 +57,6 @@ done
 [ -f "$SDL_DIR/lib/libSDL2.so" ] || {
     echo "ERROR: no prebuilt SDL2 in $SDL_DIR (pass --sdl-dir, or run tools/build_sdl_android.sh)" >&2
     exit 1; }
-[ -f "$GAME_DIR/TheTreasuresofMontezuma.exe" ] || {
-    echo "ERROR: game files not found in $GAME_DIR (pass --game-dir; see docs/GAME_DATA.md)" >&2
-    exit 1; }
-for f in bass.dll Data Music; do
-    [ -e "$GAME_DIR/$f" ] || echo "WARNING: $GAME_DIR/$f is missing (docs/GAME_DATA.md)" >&2
-done
 command -v cmake >/dev/null || { echo "ERROR: cmake not in PATH" >&2; exit 1; }
 
 if [ "$CLEAN" = 1 ]; then rm -rf "$BUILD"; fi
@@ -86,24 +81,19 @@ if [ "$NATIVE_ONLY" = 1 ]; then
     exit 0
 fi
 
-# --- 2. stage jniLibs + assets ----------------------------------------------
+# --- 2. stage jniLibs (no game data: imported by the user at first run) ----
 APP="$ROOT/platform/android/app/src/main"
-echo "== staging jniLibs and assets"
+echo "== staging jniLibs"
 mkdir -p "$APP/jniLibs/arm64-v8a"
 cp -f "$BUILD/libmain.so" "$APP/jniLibs/arm64-v8a/"
 cp -f "$SDL_DIR/lib/libSDL2.so" "$APP/jniLibs/arm64-v8a/"
 [ -f "$SDL_DIR/lib/libSDL2_ttf.so" ] && cp -f "$SDL_DIR/lib/libSDL2_ttf.so" "$APP/jniLibs/arm64-v8a/"
 
+# Remove any game data staged by an older version of this script, so it can
+# never leak into the APK.  (A developer who *wants* a self-contained APK can
+# copy the files into $APP/assets/game by hand; mz_platform.c still supports
+# that fallback.)
 rm -rf "$APP/assets/game"
-mkdir -p "$APP/assets/game"
-# copy the installed game layout; skip junk that has no business in an APK
-for f in TheTreasuresofMontezuma.exe bass.dll; do
-    [ -e "$GAME_DIR/$f" ] && cp -f "$GAME_DIR/$f" "$APP/assets/game/"
-done
-for d in Data Music; do
-    [ -d "$GAME_DIR/$d" ] && cp -R "$GAME_DIR/$d" "$APP/assets/game/"
-done
-echo "   assets/game: $(du -sh "$APP/assets/game" | cut -f1)"
 
 # --- 3. APK ------------------------------------------------------------------
 if ! command -v java >/dev/null 2>&1; then

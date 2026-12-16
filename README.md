@@ -85,20 +85,22 @@ EXE 所在目录会成为进程 cwd，并映射为 guest 的 `C:\`（游戏用 `
 ## 移动端（Android / iOS）
 
 同一份重编译代码可以打包成 Android APK（arm64-v8a，SDLActivity + Vulkan）和
-iOS 应用包（arm64，MoltenVK）。代码层适配（入口、运行期内存基址、资源解包、SDL
-预构建栈）已就位，**Android 原生库 `libmain.so` 已在 WSL1 + NDK r27c 上完整编译链接，
-APK 打包与 iOS 构建尚未在本机验证**。步骤、脚本与已知限制见
+iOS 应用包（arm64，MoltenVK），并已由 GitHub Actions 在 ubuntu / macOS runner 上
+实际编出。**安装包不含任何游戏数据**（版权受限、体积大）：Android 首次启动弹出系统
+文件夹选择器，用户选择包含 `TheTreasuresofMontezuma.exe` 的目录后复制到应用私有目录；
+iOS 由用户通过“文件”App / Finder 文件共享放进应用的 Documents；Linux 包用
+`./run-game.sh <游戏目录>` 启动。步骤、脚本与已知限制见
 [docs/BUILD-MOBILE.md](docs/BUILD-MOBILE.md)：
 
 ```sh
 bash tools/build_sdl_android.sh --ndk /opt/android/android-ndk-r27c -j2   # SDL 栈
 bash tools/build_android.sh --native-only -j2                            # libmain.so
-bash tools/build_android.sh -j2     # + 暂存资源 + Gradle APK（需 JDK 17 + Android SDK）
+bash tools/build_android.sh -j2     # + Gradle APK（需 JDK 17 + Android SDK）
 ```
 
 本地没有 JDK/Android SDK/Mac 时，交给 GitHub Actions：`.github/workflows/ci.yml`
 在 ubuntu/macos runner 上分别构建桌面（含 lavapipe 离屏测试）、Android APK 和 iOS
-应用包；生成代码与游戏文件不入库，由 Actions 从 WebDAV 拉取并缓存在 Actions cache
+应用包；生成代码树不入库，由 Actions 从 WebDAV 拉取并缓存在 Actions cache
 （secrets `WEBDAV_URL` / `WEBDAV_USER` / `WEBDAV_PASS`）；推 `v*` tag 会把三平台产物
 发到公开 Release。详见 `docs/BUILD-MOBILE.md` 的「GitHub Actions」一节。
 
