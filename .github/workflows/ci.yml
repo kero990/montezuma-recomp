@@ -94,9 +94,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - name: Install Android SDK packages
-        run: sdkmanager --install "platforms;android-34" "build-tools;34.0.0"
+        # ubuntu runners ship the Android SDK (ANDROID_HOME) with cmdline-tools;
+        # setup-android@v3 fails on the current image (its pinned cmdline-tools
+        # is older than the preinstalled one and its license step hits EOF).
+        run: |
+          SDKMANAGER="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER=$(command -v sdkmanager)
+          echo "sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0"
       - name: Cache NDK r27c
         id: ndk-cache
         uses: actions/cache@v4
@@ -144,7 +151,7 @@ jobs:
   ios:
     needs: deps
     if: needs.deps.outputs.ready == 'true'
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 90
     # Not verified on a Mac yet: let the job report its result without
     # turning the whole workflow red. Remove this once the iOS build is green.
