@@ -83,7 +83,7 @@ jobs:
     timeout-minutes: 90
     env:
       MONTEZUMA_GH_MIRROR: ""          # runners reach github.com directly
-      NDK_DIR: ${{ runner.temp }}/android-ndk-r27c
+      NDK_DIR: ${{ github.workspace }}/android-ndk-r27c
     steps:
       - uses: actions/checkout@v4
       - name: Fetch generated sources and game data
