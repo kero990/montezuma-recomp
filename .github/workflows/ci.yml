@@ -216,6 +216,11 @@ jobs:
         run: |
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then V="${GITHUB_REF_NAME#v}"; else V="${MONTEZUMA_VERSION:-0.1.3-pre.dev}"; fi
           echo "MONTEZUMA_VERSION=$V" >> "$GITHUB_ENV"
+          # actions/checkout defaults to a depth-1 clone; unshallow so the
+          # commit count (the Android versionCode) is the real history length.
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --unshallow --tags --quiet || true
+          fi
           echo "MONTEZUMA_VERSION_CODE=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
       - name: Build libmain.so (arm64-v8a)
         run: |

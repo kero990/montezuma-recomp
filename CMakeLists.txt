@@ -23,7 +23,7 @@ project(montezuma_recomp VERSION 0.1.3 LANGUAGES C)
 
 # Version string shown in the startup log and in the mobile bundle metadata.
 # Until the port is playable end to end every release is a pre-release tag
-# (v0.1.3-pre.1, v0.1.3-pre.2, ...); CI marks those GitHub releases as
+# (v0.1.3-pre.2, v0.1.3-pre.2, ...); CI marks those GitHub releases as
 # pre-releases. Override with -DMONTEZUMA_VERSION=... for a tag build.
 set(MONTEZUMA_VERSION "${PROJECT_VERSION}-pre.1" CACHE STRING
     "Port version string (the git tag is v<MONTEZUMA_VERSION>)")
