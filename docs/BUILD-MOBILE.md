@@ -10,7 +10,7 @@
 |---|---|---|
 | Android arm64-v8a | **已跑通**：本机（WSL1 + NDK r27c）与 GitHub Actions 都编译链接出 `libmain.so`；Actions 上 Gradle 打出 debug APK（artifact `apk-debug`） | APK **不含游戏数据**：首次启动弹出系统文件夹选择器，用户导入后复制到应用私有目录（`GameImporter.java`）；Gradle 只打包（不调 NDK/CMake） |
 | iOS arm64 | **已跑通**：GitHub Actions `macos-latest`（Xcode 26.6）编出无签名 `montezuma.app` 并打包（artifact `ios-app-unsigned`） | 应用包**不含游戏数据**：用户通过“文件”App / Finder 文件共享把游戏放进 Documents；需要 Mac + Xcode + iOS 版 SDL2 静态库 + MoltenVK；真机运行未验证 |
-| Linux 桌面 | 既有路径不变 | Android/iOS 的改动全部在 `#if ANDROID/APPLE/MZ_IOS` 或 `mz_platform.c` 末尾；CI 里用 lavapipe 跑 `test_vk_offscreen` |
+| Linux 桌面 | 既有路径不变；Release 改为 Debian 10（gcc 8.3 / glibc 2.28）构建 x86_64 + arm64 双架构 | Android/iOS 的改动全部在 `#if ANDROID/APPLE/MZ_IOS` 或 `mz_platform.c` 末尾；CI 里用 lavapipe 跑 `test_vk_offscreen`；两架构二进制所需 glibc 符号版本 ≤ 2.27 |
 
 ## 代码层面已经做了的适配
 
@@ -139,12 +139,12 @@ SDLActivity (Java, org.libsdl.app)
 
 仓库公开，但**不含任何游戏文件**（`assets/` 与 `src/game/recomp/gen/` 被 `.gitignore`
 排除）。`.github/workflows/ci.yml` 在 GitHub 托管 runner 上跑；CI 只需要生成代码树，
-三平台产物都不含游戏数据：
+各平台产物都不含游戏数据：
 
 | job | runner | 做什么 |
 |---|---|---|
 | `deps` | ubuntu-latest | 从 WebDAV 拉取 `gen.tar.gz` 并存入 Actions cache（命中则跳过） |
-| `linux` | ubuntu-latest + `debian:10` 容器 | 矩阵 `x64` / `arm64`：恢复 cache；`tools/build_linux_glibc228.sh` 在 Debian 10（gcc 8.3、glibc 2.28）里构建，x64 原生、arm64 用 `gcc-aarch64-linux-gnu` 交叉（arm64 SDL2 2.0.9 / SDL2_ttf 2.0.15 取自 Debian 10 归档）；`-DMONTEZUMA_VK=ON`；x64 另在宿主 lavapipe 上跑 `test_vk_offscreen`；打包 `montezuma-linux-x86_64.tar.gz` / `montezuma-linux-arm64.tar.gz`（`montezuma` + `run-game.sh`，不含游戏数据），并校验二进制所需 glibc 符号版本 ≤ 2.28 |
+| `linux` | ubuntu-latest + `debian:10` 容器 | 矩阵 `x64` / `arm64`：恢复 cache；`tools/build_linux_glibc228.sh` 在 Debian 10（gcc 8.3、glibc 2.28）里构建，x64 原生、arm64 用 `gcc-aarch64-linux-gnu` 交叉（arm64 SDL2 2.0.9 / SDL2_ttf 2.0.15 取自 Debian 10 归档）；`-DMONTEZUMA_VK=ON`；x64 另在宿主 lavapipe 上跑 `test_vk_offscreen`；打包 `montezuma-linux-x86_64.tar.gz` / `montezuma-linux-arm64.tar.gz`（`montezuma` + `run-game.sh`，不含游戏数据），并校验二进制所需 glibc 符号版本 ≤ 2.28（实测最高 GLIBC_2.27） |
 | `android` | ubuntu-latest | 恢复 cache；JDK 17 / SDK 34 / NDK r27c，编 `libmain.so` + `assembleDebug` APK（不含游戏数据） |
 | `ios` | macos-latest | 恢复 cache；`build_sdl_ios.sh` 编静态 SDL，MoltenVK 1.4.2 静态库，Xcode 无签名编 `montezuma.app`（不含游戏数据） |
 | `release` | ubuntu-latest | 仅 `v*` tag：汇总四平台产物，发公开 GitHub Release（APK / iOS zip / Linux x86_64 + arm64 tar.gz / `SHA256SUMS.txt`） |
@@ -173,14 +173,15 @@ cache（`fail-on-cache-miss: true`），所以 secrets 只在冷缓存时需要�
 
 ### 触发与发布
 
-- push `main`/`master`、`workflow_dispatch`：跑 `deps` + 三个构建 job，不发布。
+- push `main`/`master`、`workflow_dispatch`：跑 `deps` + 构建 job（linux 矩阵两个 +
+  android + ios），不发布。
 - push `v*` tag：额外跑 `release` job，把 `Montezuma-android-arm64-debug.apk`、
-  `Montezuma-ios-unsigned.zip`、`montezuma-linux-x86_64.tar.gz`、`SHA256SUMS.txt`
-  发成公开 Release（`GITHUB_TOKEN`，需仓库 Actions 允许 workflow 写：Settings →
+  `Montezuma-ios-unsigned.zip`、`montezuma-linux-x86_64.tar.gz`、
+  `montezuma-linux-arm64.tar.gz`、`SHA256SUMS.txt` 发成公开 Release（`GITHUB_TOKEN`，需仓库 Actions 允许 workflow 写：Settings →
   Actions → General → Workflow permissions → Read and write）。
 - 国内下载 Release 资产可走镜像：
   `https://ghfast.top/https://github.com/kero990/montezuma-recomp/releases/download/<tag>/<file>`
-- 三平台产物都**不含游戏数据**：Android 首次启动导入、iOS 放进 Documents、Linux
+- 各平台产物都**不含游戏数据**：Android 首次启动导入、iOS 放进 Documents、Linux
   `./run-game.sh <游戏目录>`；用户需自备合法持有的原版游戏文件。
 
 ## iOS 构建（需 Mac，Actions 上已跑通）

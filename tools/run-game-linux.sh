@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run the recompiled Treasures of Montezuma (Linux x86_64 desktop build).
+# Run the recompiled Treasures of Montezuma (Linux x86_64 / arm64 desktop build).
 # Copied next to the binary as run-game.sh by CI.
 # Runtime deps: SDL2 (libsdl2-2.0-0) and a Vulkan 1.0 loader (libvulkan1) with
 # a working driver; without Vulkan it falls back to the CPU rasteriser.

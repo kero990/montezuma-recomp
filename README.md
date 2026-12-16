@@ -101,8 +101,25 @@ bash tools/build_android.sh -j2     # + Gradle APK（需 JDK 17 + Android SDK）
 本地没有 JDK/Android SDK/Mac 时，交给 GitHub Actions：`.github/workflows/ci.yml`
 在 ubuntu/macos runner 上分别构建桌面（含 lavapipe 离屏测试）、Android APK 和 iOS
 应用包；生成代码树不入库，由 Actions 从 WebDAV 拉取并缓存在 Actions cache
-（secrets `WEBDAV_URL` / `WEBDAV_USER` / `WEBDAV_PASS`）；推 `v*` tag 会把三平台产物
+（secrets `WEBDAV_URL` / `WEBDAV_USER` / `WEBDAV_PASS`）；推 `v*` tag 会把各平台产物
 发到公开 Release。详见 `docs/BUILD-MOBILE.md` 的「GitHub Actions」一节。
+
+### Linux 发布包的兼容性基线
+
+CI 的 Linux 构建在 **Debian 10** 容器里完成（gcc 8.3 + glibc 2.28，apt 走
+`archive.debian.org`）：项目是纯 C（C17 + 少量 GNU 扩展，没有 C++ 代码），gcc 8.3
+可直接编译，无需 Rocky 8 的 gcc-toolset。产物有两个架构：
+
+- `montezuma-linux-x86_64.tar.gz`（原生编译）
+- `montezuma-linux-arm64.tar.gz`（`gcc-aarch64-linux-gnu` 交叉编译，arm64 的
+  SDL2 2.0.9 / SDL2_ttf 2.0.15 取自 Debian 10 归档）
+
+两个二进制所需 glibc 符号版本最高为 **2.27**（≤ 2.28），因此可在 Debian 10、
+Ubuntu 18.10+、RHEL/Rocky 8+ 等任何 glibc ≥ 2.28 的发行版上运行。硬依赖只有
+`libSDL2-2.0.so.0`、`libSDL2_ttf-2.0.so.0`、`libm/libdl/libpthread/libc`；
+Vulkan loader（`libvulkan.so.1`）是运行时 `dlopen`，缺失时回退 CPU 光栅化。
+复现脚本：`tools/build_linux_glibc228.sh`（在 `debian:10` 容器内运行，
+`--arch x64|arm64`）。
 
 ## 目录结构
 
