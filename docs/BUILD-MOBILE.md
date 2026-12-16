@@ -31,7 +31,7 @@
   - 桌面：`argv[1]` 原样返回。
   - Android：`assets/game/` 首次启动解包到 `SDL_AndroidGetInternalStoragePath()/game/`
     （AAssetManager 递归拷贝），之后 EXE 路径固定指向那里；删除应用数据即重新解包。
-  - iOS：`Montezuma.app/game/` 首次启动拷贝到 `SDL_GetPrefPath()` 下（Documents 里的可写目录）。
+  - iOS：`montezuma.app/game/` 首次启动拷贝到 `SDL_GetPrefPath()` 下（Documents 里的可写目录）。
   - 移动端 `argc < 2` 不再报 usage。
 - **崩溃栈**：Android 无 `execinfo.h`，`crash_trace.c` 在 `__ANDROID__` 下输出占位信息。
 - **SDL 栈**（`cmake/PlatformSDL.cmake`）：`ANDROID OR APPLE` 时从 `MONTEZUMA_SDL2_DIR`
@@ -125,7 +125,7 @@ SDLActivity (Java, org.libsdl.app)
 | `deps` | ubuntu-latest | 检查两个不入库的输入是否就绪；不就绪则跳过后面三个 job（不标红） |
 | `linux` | ubuntu-latest | 装 `libsdl2-dev` 等，`-DMONTEZUMA_VK=ON` 全量构建 + 用 Mesa lavapipe 跑 `test_vk_offscreen` |
 | `android` | ubuntu-latest | 装 JDK 17 / SDK 34 / NDK r27c，缓存 SDL 前缀，编 `libmain.so` + `assembleDebug` APK；产物 artifact：`libmain-android-arm64`、`apk-debug` |
-| `ios` | macos-14 | `build_sdl_ios.sh` 编静态 SDL，取 MoltenVK 1.4.2 静态库，Xcode 无签名编 `Montezuma.app` 并附上 `game/`，产物：`ios-app-unsigned`（暂设 `continue-on-error`，Mac 上跑绿后去掉） |
+| `ios` | macos-14 | `build_sdl_ios.sh` 编静态 SDL，取 MoltenVK 1.4.2 静态库，Xcode 无签名编 `montezuma.app` 并附上 `game/`，产物：`ios-app-unsigned`（暂设 `continue-on-error`，Mac 上跑绿后去掉） |
 
 ### 两个不入库的输入怎么进 CI
 
@@ -169,7 +169,7 @@ cmake -S . -B build-ios -G Xcode \
 cmake --build build-ios --config Release -- \
   -sdk iphoneos -destination 'generic/platform=iOS' \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
-#  产物 build-ios/Release-iphoneos/Montezuma.app；把游戏文件拷成 Montezuma.app/game/
+#  产物 build-ios/Release-iphoneos/montezuma.app；把游戏文件拷成 montezuma.app/game/
 #  （Info.plist 已开 UIFileSharingEnabled，首次启动再拷到 Documents）
 ```
 

@@ -190,7 +190,8 @@ jobs:
           cmake --build build-ios --config Release -- \
             -sdk iphoneos -destination 'generic/platform=iOS' \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
-          APP=$(find build-ios -maxdepth 3 -name 'Montezuma.app' -type d | head -n 1)
+          APP=$(find build-ios -maxdepth 3 -name 'montezuma.app' -type d | head -n 1)
+          test -n "$APP" || { echo "no montezuma.app under build-ios"; exit 1; }
           echo "APP=$APP" >> "$GITHUB_ENV"
           ls -la "$APP"
       - name: Package app with game data
