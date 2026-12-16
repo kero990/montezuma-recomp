@@ -42,6 +42,7 @@ while [ $# -gt 0 ]; do
         --sdl-dir)     SDL_DIR="$2"; shift 2 ;;
         --game-dir)    GAME_DIR="$2"; shift 2 ;;
         --jobs|-j)     JOBS="$2"; shift 2 ;;
+        -j[0-9]*)      JOBS="${1#-j}"; shift ;;
         --native-only) NATIVE_ONLY=1; shift ;;
         --clean)       CLEAN=1; shift ;;
         --release)     GRADLE_TASK=assembleRelease; shift ;;

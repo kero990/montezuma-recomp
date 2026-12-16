@@ -44,6 +44,7 @@ while [ $# -gt 0 ]; do
         --abi)     ABI="$2"; shift 2 ;;
         --api)     API="$2"; shift 2 ;;
         --jobs|-j) JOBS="$2"; shift 2 ;;
+        -j[0-9]*)  JOBS="${1#-j}"; shift ;;
         --force)   FORCE=1; shift ;;
         -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
