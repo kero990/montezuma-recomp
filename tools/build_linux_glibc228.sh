@@ -69,13 +69,31 @@ EOF
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-COMMON_PKGS="ca-certificates curl xz-utils build-essential pkg-config libsdl2-dev libsdl2-ttf-dev libvulkan-dev"
+COMMON_PKGS="ca-certificates curl xz-utils build-essential pkg-config"
 if [ "$ARCH" = arm64 ]; then
+    # gcc-aarch64-linux-gnu only Recommends the cross libc; without it the
+    # linker cannot find Scrt1.o / crti.o / -lc.
     apt-get install -y --no-install-recommends $COMMON_PKGS \
-        gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+        gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross
 else
-    apt-get install -y --no-install-recommends $COMMON_PKGS
+    apt-get install -y --no-install-recommends $COMMON_PKGS \
+        libsdl2-dev libsdl2-ttf-dev
 fi
+
+# --- Vulkan headers (newer than buster's 1.1.97: VK_EXT_headless_surface) ---
+# Only headers are needed: the loader (libvulkan.so.1) is dlopen()ed at run
+# time, so nothing is linked against a Vulkan library.
+VK_HEADERS_VER=1.3.296
+VK_INC=/opt/vulkan-headers/include
+if [ ! -f "$VK_INC/vulkan/vulkan.h" ]; then
+    echo "== fetching Vulkan-Headers ${VK_HEADERS_VER}"
+    curl -fL --retry 3 -o /tmp/vkheaders.tar.gz \
+        "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${VK_HEADERS_VER}.tar.gz"
+    mkdir -p /opt/vulkan-headers
+    tar -xzf /tmp/vkheaders.tar.gz -C /opt/vulkan-headers --strip-components=1
+    rm -f /tmp/vkheaders.tar.gz
+fi
+[ -f "$VK_INC/vulkan/vulkan.h" ] || { echo "ERROR: Vulkan headers missing" >&2; exit 1; }
 
 # --- CMake >= 3.20: buster ships 3.13, download a portable upstream build ---
 CMV=$(cmake --version 2>/dev/null | head -n 1 || true)
@@ -125,7 +143,7 @@ CMAKE_ARGS=(
     -S "$SRC" -B "$BUILD"
     -DCMAKE_BUILD_TYPE=Release
     -DMONTEZUMA_VK=ON
-    -DMZ_VK_INCLUDE=/usr/include
+    -DMZ_VK_INCLUDE="$VK_INC"
 )
 if [ "$ARCH" = arm64 ]; then
     CMAKE_ARGS+=(-DCMAKE_TOOLCHAIN_FILE="$SRC/toolchains/aarch64.cmake")
