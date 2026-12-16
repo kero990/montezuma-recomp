@@ -2,25 +2,27 @@
 # ci.yml - build/test the desktop and mobile ports on GitHub-hosted runners
 # =============================================================================
 # Jobs:
-#   deps     checks that the two non-git inputs are available (see below)
+#   deps     restores the non-git inputs (WebDAV -> Actions cache)
 #   linux    desktop build with Vulkan + the offscreen GPU test (lavapipe)
 #   android  libmain.so (NDK r27c) + debug APK (Gradle, JDK 17, SDK 34)
-#   ios      SDL2 static + MoltenVK + unsigned Montezuma.app (macos-14)
+#   ios      SDL2 static + MoltenVK + unsigned Montezuma.app (macos-latest)
+#   release  on v* tags: publishes the three platform packages as a public
+#            GitHub Release (assets + SHA256SUMS.txt)
 #
 # The generated recompiled tree (src/game/recomp/gen) and the game files
-# (assets/) are not distributed with the repository. CI takes them from a
-# release tagged "deps" of this same repository (gen.tar.gz, game.tar.gz);
-# tools/ci_deps.sh --help explains how to create it. Without that release
-# (or without them committed in a private repo) the build jobs are skipped
-# instead of failing.
+# (assets/) are not distributed with the repository: they are copyrighted
+# derivatives/copies of the game. The `deps` job downloads them from WebDAV
+# (secrets WEBDAV_URL / WEBDAV_USER / WEBDAV_PASS, see tools/ci_deps.sh) and
+# stores them in the Actions cache; build jobs only restore that cache, so
+# the secrets are needed once per cache key, not in every job.
 # =============================================================================
 name: ci
 
 on:
-  workflow_dispatch:
   push:
     branches: [main, master]
-  pull_request:
+    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -32,31 +34,46 @@ concurrency:
 jobs:
   deps:
     runs-on: ubuntu-latest
-    outputs:
-      ready: ${{ steps.check.outputs.ready }}
     steps:
       - uses: actions/checkout@v4
-      - id: check
-        name: Check CI inputs
+      - name: Restore game data + generated sources from cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            assets
+            src/game/recomp/gen
+          key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
+      - name: Fetch game data + generated sources (WebDAV)
+        if: steps.cache.outputs.cache-hit != 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash tools/ci_deps.sh --check >> "$GITHUB_OUTPUT"
-      - name: Note when inputs are missing
-        if: steps.check.outputs.ready != 'true'
-        run: |
-          echo "::notice title=CI inputs missing::No 'deps' release with gen.tar.gz + game.tar.gz; build jobs skipped. See docs/BUILD-MOBILE.md."
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
+          WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
+        run: bash tools/ci_deps.sh
+      - name: Save game data + generated sources to cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            assets
+            src/game/recomp/gen
+          key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
 
   linux:
     needs: deps
-    if: needs.deps.outputs.ready == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch generated sources and game data
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash tools/ci_deps.sh
+      - name: Restore game data + generated sources
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            assets
+            src/game/recomp/gen
+          key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
+          fail-on-cache-miss: true
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -93,7 +110,6 @@ jobs:
 
   android:
     needs: deps
-    if: needs.deps.outputs.ready == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -101,10 +117,14 @@ jobs:
       NDK_DIR: ${{ github.workspace }}/android-ndk-r27c
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch generated sources and game data
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash tools/ci_deps.sh
+      - name: Restore game data + generated sources
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            assets
+            src/game/recomp/gen
+          key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
+          fail-on-cache-miss: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -165,7 +185,6 @@ jobs:
 
   ios:
     needs: deps
-    if: needs.deps.outputs.ready == 'true'
     runs-on: macos-latest
     timeout-minutes: 90
     env:
@@ -173,10 +192,14 @@ jobs:
       IOS_MIN: "13.0"
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch generated sources and game data
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash tools/ci_deps.sh
+      - name: Restore game data + generated sources
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            assets
+            src/game/recomp/gen
+          key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
+          fail-on-cache-miss: true
       - name: Show Xcode version
         run: xcodebuild -version
       - name: Build SDL stack for iOS
@@ -215,3 +238,38 @@ jobs:
           name: ios-app-unsigned
           path: Montezuma-ios-unsigned.zip
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, android, ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build outputs
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Collect release assets
+        run: |
+          set -eu
+          mkdir -p out
+          cp "$(find dist/linux-desktop -name 'montezuma-linux-x86_64.tar.gz' | head -n 1)" out/
+          cp "$(find dist/apk-debug -name '*.apk' | head -n 1)" out/Montezuma-android-arm64-debug.apk
+          cp "$(find dist/ios-app-unsigned -name 'Montezuma-ios-unsigned.zip' | head -n 1)" out/
+          (cd out && sha256sum * > SHA256SUMS.txt && ls -la)
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          fail_on_unmatched_files: true
+          body: |
+            The Treasures of Montezuma 静态重编译移植（预览构建）。
+
+            - `Montezuma-android-arm64-debug.apk` — Android arm64-v8a，debug 签名，可直接安装；首次启动把内置的 game/ 解包到应用私有目录。
+            - `Montezuma-ios-unsigned.zip` — iOS arm64 未签名 `montezuma.app`（含 game/），需自行签名后安装。
+            - `montezuma-linux-x86_64.tar.gz` — Linux x86_64 桌面版（`montezuma` + `assets/` + `run-game.sh`），运行需要 SDL2 与 Vulkan 1.0 loader。
+            - `SHA256SUMS.txt` — 以上文件的校验和。
+
+            仓库不含任何游戏文件：构建时由 Actions 从 WebDAV 拉取并缓存在 Actions cache。
+            安装包/压缩包内含游戏资源，仅供合法持有原版游戏者个人使用。

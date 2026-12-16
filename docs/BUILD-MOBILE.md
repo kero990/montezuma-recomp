@@ -116,35 +116,52 @@ SDLActivity (Java, org.libsdl.app)
 - **其他已知限制**：APK 签名/图标仍是 SDL 模板默认的 `ic_launcher.png`，发布需自备
   keystore；首次启动解包是纯文件拷贝，没有进度条（几百 MB 数据在低端机可能几秒到十几秒）。
 
-## GitHub Actions（无本地 SDK/Mac 时在这里编）
+## GitHub Actions（公开仓库 + 公开 Release）
 
-`.github/workflows/ci.yml` 在 GitHub 托管 runner 上跑四个 job：
+仓库公开，但**不含任何游戏文件**（`assets/` 与 `src/game/recomp/gen/` 被 `.gitignore`
+排除）。`.github/workflows/ci.yml` 在 GitHub 托管 runner 上跑：
 
 | job | runner | 做什么 |
 |---|---|---|
-| `deps` | ubuntu-latest | 检查两个不入库的输入是否就绪；不就绪则跳过后面三个 job（不标红） |
-| `linux` | ubuntu-latest | 装 `libsdl2-dev` 等，`-DMONTEZUMA_VK=ON` 全量构建 + 用 Mesa lavapipe 跑 `test_vk_offscreen` |
-| `android` | ubuntu-latest | 装 JDK 17 / SDK 34 / NDK r27c，缓存 SDL 前缀，编 `libmain.so` + `assembleDebug` APK；产物 artifact：`libmain-android-arm64`、`apk-debug` |
-| `ios` | macos-latest | `build_sdl_ios.sh` 编静态 SDL，取 MoltenVK 1.4.2 静态库，Xcode 无签名编 `montezuma.app` 并附上 `game/`，产物：`ios-app-unsigned` |
+| `deps` | ubuntu-latest | 从 WebDAV 拉取 `gen.tar.gz` + `game.tar.gz` 并存入 Actions cache（命中则跳过） |
+| `linux` | ubuntu-latest | 恢复 cache；装 `libsdl2-dev` 等，`-DMONTEZUMA_VK=ON` 全量构建 + lavapipe 跑 `test_vk_offscreen`；打包 `montezuma-linux-x86_64.tar.gz` |
+| `android` | ubuntu-latest | 恢复 cache；JDK 17 / SDK 34 / NDK r27c，编 `libmain.so` + `assembleDebug` APK |
+| `ios` | macos-latest | 恢复 cache；`build_sdl_ios.sh` 编静态 SDL，MoltenVK 1.4.2 静态库，Xcode 无签名编 `montezuma.app` 并附上 `game/` |
+| `release` | ubuntu-latest | 仅 `v*` tag：汇总三平台产物，发公开 GitHub Release（APK / iOS zip / Linux tar.gz / `SHA256SUMS.txt`） |
 
-### 两个不入库的输入怎么进 CI
+### 不入库的输入：WebDAV + Actions cache
 
-`src/game/recomp/gen/`（生成代码）和 `assets/`（游戏文件）被 `.gitignore` 排除，
-CI 从**同一个仓库**的 `deps` release 取两个压缩包（`GITHUB_TOKEN` 对私有库同样可读）：
+在本仓库 Settings → Secrets and variables → Actions 配好（与其它移植仓库同名）：
+
+| secret | 含义 |
+|---|---|
+| `WEBDAV_URL` | 存放 `gen.tar.gz` 和 `game.tar.gz` 的 WebDAV 目录，如 `https://host/dav/montezuma` |
+| `WEBDAV_USER` / `WEBDAV_PASS` | HTTP Basic 认证，可留空 |
+
+在生成过代码、放好游戏文件的机器上（仓库根目录）打包并上传到该目录：
 
 ```sh
-# 在生成过代码、放好游戏文件的机器上（仓库根目录）：
 tar -czf gen.tar.gz  -C . src/game/recomp/gen
 tar -czf game.tar.gz -C . assets
-gh release create deps gen.tar.gz game.tar.gz -R <owner>/<repo> --title "CI inputs"
 ```
 
 两个压缩包内路径都相对仓库根（`src/game/recomp/gen/...`、`assets/...`），
-`tools/ci_deps.sh` 下载后直接解到仓库根。若你选择把这两样直接提交进私有仓库，
-脚本检测到文件已在树里就什么都不做（`tools/ci_deps.sh --check` 输出 `ready=true`）。
+`tools/ci_deps.sh` 下载后直接解到仓库根。`deps` job 只在 cache 未命中时访问
+WebDAV，成功后以 `mz-deps-<MANIFEST.sha256 哈希>` 存入 Actions cache；
+`linux`/`android`/`ios` 只恢复 cache（`fail-on-cache-miss: true`），所以 secrets
+只在冷缓存时需要。本地已有文件时脚本直接跳过（`--check` 输出 `ready=true`）。
 
-触发：`workflow_dispatch`、推送到 `main`/`master`、PR。首次使用步骤：
-push 仓库 → 建 `deps` release → 在 Actions 页手动 Run workflow（或再 push 一次）。
+### 触发与发布
+
+- push `main`/`master`、`workflow_dispatch`：跑 `deps` + 三个构建 job，不发布。
+- push `v*` tag：额外跑 `release` job，把 `Montezuma-android-arm64-debug.apk`、
+  `Montezuma-ios-unsigned.zip`、`montezuma-linux-x86_64.tar.gz`、`SHA256SUMS.txt`
+  发成公开 Release（`GITHUB_TOKEN`，需仓库 Actions 允许 workflow 写：Settings →
+  Actions → General → Workflow permissions → Read and write）。
+- 国内下载 Release 资产可走镜像：
+  `https://ghfast.top/https://github.com/kero990/montezuma-recomp/releases/download/<tag>/<file>`
+- 注意 APK / iOS 包内嵌了 `game/`（`assets/`），Linux 包也带 `assets/`：仅供合法持有
+  原版游戏者个人使用。
 
 ## iOS 构建（需 Mac，Actions 上已跑通）
 
