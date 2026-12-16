@@ -75,6 +75,31 @@ jobs:
           GL=$(command -v glslang || command -v glslangValidator)
           echo "glslang: $GL"
           MZ_GLSLANG="$GL" timeout 120 ./test_vk_offscreen
+      - name: Package desktop build with game data
+        run: |
+          stage=montezuma-linux-x86_64
+          mkdir -p "$stage"
+          cp build-ci/montezuma "$stage/"
+          cp -R assets "$stage/assets"
+          cat > "$stage/run-game.sh" <<'EOF'
+#!/bin/sh
+# Recompiled Treasures of Montezuma, Linux x86_64.
+# Runtime deps: SDL2 (libsdl2-2.0-0) and a Vulkan 1.0 loader (libvulkan1) with
+# a working driver; without Vulkan it falls back to the CPU rasteriser.
+# Needs the files next to the EXE in assets/ (Data/, Music/, bass.dll).
+d=$(cd "$(dirname "$0")" && pwd)
+: "${MONTEZUMA_RENDER_BACKEND:=vk}"
+export MONTEZUMA_RENDER_BACKEND
+exec "$d/montezuma" "$d/assets/TheTreasuresofMontezuma.exe" "$@"
+EOF
+          chmod +x "$stage/run-game.sh" "$stage/montezuma"
+          tar -czf montezuma-linux-x86_64.tar.gz "$stage"
+          ls -la montezuma-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-desktop
+          path: montezuma-linux-x86_64.tar.gz
+          if-no-files-found: error
 
   android:
     needs: deps
