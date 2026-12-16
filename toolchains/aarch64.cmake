@@ -39,3 +39,9 @@ list(APPEND CMAKE_PREFIX_PATH /usr/lib/aarch64-linux-gnu/cmake /usr/lib/aarch64-
 
 set(ENV{PKG_CONFIG_LIBDIR} /usr/lib/aarch64-linux-gnu/pkgconfig)
 set(ENV{PKG_CONFIG_PATH} "")
+
+# A distro libSDL2.so links X11/Wayland/ALSA/Pulse directly. When cross-linking
+# against arm64 SDL2 packages whose arm64 dependencies are not installed in the
+# sysroot, ld would try to resolve symbols inside libSDL2.so and fail. Those
+# libraries are only needed on the target at run time, so skip that check.
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-Wl,--allow-shlib-undefined")

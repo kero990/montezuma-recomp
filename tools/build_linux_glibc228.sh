@@ -142,14 +142,6 @@ if [ "$ARCH" = arm64 ]; then
     cp -a /usr/include/SDL2 /usr/aarch64-linux-gnu/include/
     cp -a /usr/lib/aarch64-linux-gnu/libSDL2* /usr/aarch64-linux-gnu/lib/
     cp -a /usr/lib/aarch64-linux-gnu/libSDL2_ttf* /usr/aarch64-linux-gnu/lib/
-
-    echo "== cross probe: include search paths"
-    echo | aarch64-linux-gnu-gcc -E -v - 2>&1 | sed -n '/search starts here:/,/End of search list/p' || true
-    printf '#include <SDL2/SDL.h>\nint main(void){return SDL_Init(0);}\n' > /tmp/sdlprobe.c
-    if ! aarch64-linux-gnu-gcc -I/usr/include/SDL2 /tmp/sdlprobe.c -lSDL2 -o /tmp/sdlprobe; then
-        echo "WARNING: direct SDL2 cross probe failed" >&2
-    fi
-    rm -f /tmp/sdlprobe /tmp/sdlprobe.c
 fi
 
 # --- configure + build ------------------------------------------------------
@@ -163,6 +155,10 @@ CMAKE_ARGS=(
 )
 if [ "$ARCH" = arm64 ]; then
     CMAKE_ARGS+=(-DCMAKE_TOOLCHAIN_FILE="$SRC/toolchains/aarch64.cmake")
+    # Debian's arm64 libSDL2.so links X11/Wayland/ALSA/Pulse directly; those
+    # arm64 libraries are only needed on the target at run time, not while
+    # cross-linking, so let ld skip resolving symbols inside shared libraries.
+    CMAKE_ARGS+=(-DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined)
 fi
 if ! cmake "${CMAKE_ARGS[@]}"; then
     echo "== CMakeError.log ==" >&2
