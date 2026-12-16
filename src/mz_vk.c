@@ -24,6 +24,14 @@
 #include <vulkan/vulkan.h>
 #include "mz_vk.h"
 
+#if defined(MZ_VK_LINKED)
+/* VK_NO_PROTOTYPES hides every entry point declaration.  In the linked mode
+ * (MoltenVK on iOS) vkGetInstanceProcAddr is the one symbol we take directly
+ * from the implementation instead of dlopen()ing it. */
+extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance,
+                                                                     const char *pName);
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

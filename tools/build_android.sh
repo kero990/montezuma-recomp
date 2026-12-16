@@ -130,7 +130,9 @@ printf 'sdk.dir=%s\n' "$(esc "$SDK")" \
 echo "== gradle $GRADLE_TASK"
 (
     cd "$ROOT/platform/android"
-    sh ./gradlew --no-daemon "$GRADLE_TASK"
+    # gradlew is a bash script (arrays, function keyword): run it with bash,
+    # not the /bin/sh that may be dash.
+    bash ./gradlew --no-daemon "$GRADLE_TASK"
 )
 
 APK=$(find "$ROOT/platform/android/app/build/outputs/apk" -name '*.apk' -newer "$BUILD/libmain.so" 2>/dev/null | head -n 1)
