@@ -84,12 +84,14 @@ EXE 所在目录会成为进程 cwd，并映射为 guest 的 `C:\`（游戏用 `
 
 ## 移动端（Android / iOS）
 
-同一份重编译代码可以打包成 Android APK（arm64-v8a，SDLActivity + Vulkan）和
-iOS 应用包（arm64，MoltenVK），并已由 GitHub Actions 在 ubuntu / macOS runner 上
-实际编出。**安装包不含任何游戏数据**（版权受限、体积大）：Android 首次启动弹出系统
+同一份重编译代码可以打包成 Android APK（arm64-v8a，SDLActivity + Vulkan，图标取自
+游戏 EXE 的资源、固定横屏）和 iOS 应用包（arm64，MoltenVK，CI 打成可直接侧载的
+无签名 `.ipa`），并已由 GitHub Actions 在 ubuntu / macOS runner 上实际编出。
+**安装包不含任何游戏数据**（版权受限、体积大）：Android 首次启动弹出系统
 文件夹选择器，用户选择包含 `TheTreasuresofMontezuma.exe` 的目录后复制到应用私有目录；
 iOS 由用户通过“文件”App / Finder 文件共享放进应用的 Documents；Linux 包用
-`./run-game.sh <游戏目录>` 启动。步骤、脚本与已知限制见
+`./run-game.sh <游戏目录>` 启动。iOS 的 `.ipa` 在**巨魔（TrollStore）**设备上直接用
+TrollStore 打开即可安装（TrollStore 会自行伪签名）。步骤、脚本与已知限制见
 [docs/BUILD-MOBILE.md](docs/BUILD-MOBILE.md)：
 
 ```sh
@@ -102,7 +104,9 @@ bash tools/build_android.sh -j2     # + Gradle APK（需 JDK 17 + Android SDK）
 在 ubuntu/macos runner 上分别构建桌面（含 lavapipe 离屏测试）、Android APK 和 iOS
 应用包；生成代码树不入库，由 Actions 从 WebDAV 拉取并缓存在 Actions cache
 （secrets `WEBDAV_URL` / `WEBDAV_USER` / `WEBDAV_PASS`）；推 `v*` tag 会把各平台产物
-发到公开 Release。详见 `docs/BUILD-MOBILE.md` 的「GitHub Actions」一节。
+发到 GitHub Release。**发布约定**：在移植真正跑通之前不发正式版，所有 tag 都带
+`-pre.N` 后缀（如 `v0.1.3-pre.1`、`v0.1.3-pre.2`），CI 自动把带后缀的 tag 标成
+GitHub 的 pre-release。详见 `docs/BUILD-MOBILE.md` 的「GitHub Actions」一节。
 
 ### Linux 发布包的兼容性基线
 
@@ -175,9 +179,12 @@ toolchains/               可选的交叉编译工具链文件（非默认路径
 - 多纹理阶段（stage1+）未实现，仅 stage0 采样；少数特效可能因此缺失。
 - `d3res_Release` 未释放像素副本（长时间运行的内存占用会缓慢增长）。
 - 每帧一次 `GetProcAddress("DebugSetMute")` 失败会刷日志（无害）。
-- 运行期只在 Linux（X11/Wayland 经 SDL）实测过；macOS 未验证。移动端已在
-  GitHub Actions 上编出 debug APK 与无签名 iOS `.app`（见 `docs/BUILD-MOBILE.md`），
-  但未在真机上跑过。
+- 运行期只在 Linux（X11/Wayland 经 SDL）实测过；macOS 未验证。移动端由
+  GitHub Actions 编出 debug APK 与无签名 iOS `.ipa`（见 `docs/BUILD-MOBILE.md`）。
+- C++ 异常（MSVC EH）：只有 `sub_004A4A80`（`Quest.sav` 读取）的 catch funclet 有
+  手写 lift 与宿主落地垫；存档/文件缺失时游戏抛 `catch(int)` 已被正常接住。其余
+  约 9 个 catch funclet 尚未注册进分发表（见 `src/montezuma_patch.c` 的说明），
+  在对应函数抛异常时仍可能崩溃。
 
 ## 诊断开关（排查问题先看这里）
 

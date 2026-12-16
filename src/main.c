@@ -96,6 +96,10 @@ void recomp_hit_probe(uint32_t id, uint32_t ctrl) {
     fprintf(stderr, "[hit] idx=%u ctrl=0x%08X at %d,%d\n", (unsigned)id, ctrl, mx, my);
 }
 
+#ifndef MONTEZUMA_VERSION
+#define MONTEZUMA_VERSION "dev"
+#endif
+
 int main(int argc, char **argv) {
 #if !defined(__ANDROID__) && !defined(MZ_IOS)
     if (argc < 2) { usage(argv[0]); return 64; }
@@ -103,6 +107,7 @@ int main(int argc, char **argv) {
     /* Android: make the fprintf(stderr, ...) diagnostics visible in logcat. */
     mz_platform_log_init();
 #endif
+    fprintf(stderr, "[montezuma] version %s\n", MONTEZUMA_VERSION);
 
     /* Mobile: the CPU rasteriser cannot drive a phone in real time, so the
      * Vulkan 1.0 backend (built by default on Android) is the default there.

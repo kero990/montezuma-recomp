@@ -8,8 +8,8 @@
 
 | 平台 | 状态 | 说明 |
 |---|---|---|
-| Android arm64-v8a | **已跑通**：本机（WSL1 + NDK r27c）与 GitHub Actions 都编译链接出 `libmain.so`；Actions 上 Gradle 打出 debug APK（artifact `apk-debug`） | APK **不含游戏数据**：首次启动弹出系统文件夹选择器，用户导入后复制到应用私有目录（`GameImporter.java`）；Gradle 只打包（不调 NDK/CMake） |
-| iOS arm64 | **已跑通**：GitHub Actions `macos-latest`（Xcode 26.6）编出无签名 `montezuma.app` 并打包（artifact `ios-app-unsigned`） | 应用包**不含游戏数据**：用户通过“文件”App / Finder 文件共享把游戏放进 Documents；需要 Mac + Xcode + iOS 版 SDL2 静态库 + MoltenVK；真机运行未验证 |
+| Android arm64-v8a | **已跑通**：本机（WSL1 + NDK r27c）与 GitHub Actions 都编译链接出 `libmain.so`；Actions 上 Gradle 打出 debug APK（artifact `apk-debug`） | APK **不含游戏数据**：首次启动弹出系统文件夹选择器，用户导入后复制到应用私有目录（`GameImporter.java`）；Gradle 只打包（不调 NDK/CMake）；启动图标继承游戏 EXE 图标（`mipmap-*` + v26 自适应图标），强制横屏（`SDL_HINT_ORIENTATIONS` + manifest `sensorLandscape`） |
+| iOS arm64 | **已跑通**：GitHub Actions `macos-latest`（Xcode 26.6）编出无签名 `montezuma.app` 并打成 `Montezuma-ios-unsigned.ipa`（artifact `ios-app-unsigned`） | 应用包**不含游戏数据**：用户通过“文件”App / Finder 文件共享把游戏放进 Documents；`.ipa` 可用巨魔（TrollStore）直接安装（自动伪签名），见下文；需要 Mac + Xcode + iOS 版 SDL2 静态库 + MoltenVK 才能自行构建；真机运行未验证 |
 | Linux 桌面 | 既有路径不变；Release 改为 Debian 10（gcc 8.3 / glibc 2.28）构建 x86_64 + arm64 双架构 | Android/iOS 的改动全部在 `#if ANDROID/APPLE/MZ_IOS` 或 `mz_platform.c` 末尾；CI 里用 lavapipe 跑 `test_vk_offscreen`；两架构二进制所需 glibc 符号版本 ≤ 2.27 |
 
 ## 代码层面已经做了的适配
@@ -147,7 +147,7 @@ SDLActivity (Java, org.libsdl.app)
 | `linux` | ubuntu-latest + `debian:10` 容器 | 矩阵 `x64` / `arm64`：恢复 cache；`tools/build_linux_glibc228.sh` 在 Debian 10（gcc 8.3、glibc 2.28）里构建，x64 原生、arm64 用 `gcc-aarch64-linux-gnu` 交叉（arm64 SDL2 2.0.9 / SDL2_ttf 2.0.15 取自 Debian 10 归档）；`-DMONTEZUMA_VK=ON`；x64 另在宿主 lavapipe 上跑 `test_vk_offscreen`；打包 `montezuma-linux-x86_64.tar.gz` / `montezuma-linux-arm64.tar.gz`（`montezuma` + `run-game.sh`，不含游戏数据），并校验二进制所需 glibc 符号版本 ≤ 2.28（实测最高 GLIBC_2.27） |
 | `android` | ubuntu-latest | 恢复 cache；JDK 17 / SDK 34 / NDK r27c，编 `libmain.so` + `assembleDebug` APK（不含游戏数据） |
 | `ios` | macos-latest | 恢复 cache；`build_sdl_ios.sh` 编静态 SDL，MoltenVK 1.4.2 静态库，Xcode 无签名编 `montezuma.app`（不含游戏数据） |
-| `release` | ubuntu-latest | 仅 `v*` tag：汇总四平台产物，发公开 GitHub Release（APK / iOS zip / Linux x86_64 + arm64 tar.gz / `SHA256SUMS.txt`） |
+| `release` | ubuntu-latest | 仅 `v*` tag：汇总四平台产物，发 GitHub Release（APK / iOS ipa / Linux x86_64 + arm64 tar.gz / `SHA256SUMS.txt`）；tag 带 `-pre.N` 后缀时自动标为 pre-release |
 
 ### 不入库的输入：WebDAV + Actions cache
 
@@ -176,9 +176,17 @@ cache（`fail-on-cache-miss: true`），所以 secrets 只在冷缓存时需要�
 - push `main`/`master`、`workflow_dispatch`：跑 `deps` + 构建 job（linux 矩阵两个 +
   android + ios），不发布。
 - push `v*` tag：额外跑 `release` job，把 `Montezuma-android-arm64-debug.apk`、
-  `Montezuma-ios-unsigned.zip`、`montezuma-linux-x86_64.tar.gz`、
-  `montezuma-linux-arm64.tar.gz`、`SHA256SUMS.txt` 发成公开 Release（`GITHUB_TOKEN`，需仓库 Actions 允许 workflow 写：Settings →
+  `Montezuma-ios-unsigned.ipa`、`montezuma-linux-x86_64.tar.gz`、
+  `montezuma-linux-arm64.tar.gz`、`SHA256SUMS.txt` 发成 GitHub Release（`GITHUB_TOKEN`，需仓库 Actions 允许 workflow 写：Settings →
   Actions → General → Workflow permissions → Read and write）。
+- **版本号约定**：未真正跑通前不发正式版，tag 一律用 `vX.Y.Z-pre.N`（例如
+  `v0.1.3-pre.1`）；`release` job 用 `contains(github.ref_name, '-')` 自动设为
+  pre-release。APK 的 `versionName` 取自 tag（`MONTEZUMA_VERSION`），
+  `versionCode` 取 git 提交数（单调递增）；iOS 的 `CFBundleShortVersionString`
+  来自 `-DMONTEZUMA_VERSION=...`；启动日志第一行打印 `[montezuma] version ...`。
+- CI 在恢复/下载生成树后会再跑一遍 `tools/patch_eh.py` 与
+  `tools/patch_dispatch.py`，所以 WebDAV 上的旧 `gen.tar.gz` 也能得到最新的落地垫
+  与手写 lift（这两个脚本幂等）。
 - 国内下载 Release 资产可走镜像：
   `https://ghfast.top/https://github.com/kero990/montezuma-recomp/releases/download/<tag>/<file>`
 - 各平台产物都**不含游戏数据**：Android 首次启动导入、iOS 放进 Documents、Linux
@@ -211,7 +219,29 @@ cmake --build build-ios --config Release -- \
 #  安装并签名后，把游戏文件（TheTreasuresofMontezuma.exe、Data/、Music/、bass.dll）
 #  通过“文件”App 或 Finder/iTunes 文件共享放进本应用的 Documents（或 Documents/game/）
 #  （Info.plist 已开 UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace）
+
+# 4. 打成侧载用的 .ipa（TrollStore / AltStore / Sideloadly 均可识别）
+rm -rf Payload && mkdir -p Payload
+cp -R build-ios/Release-iphoneos/montezuma.app Payload/
+zip -qry Montezuma-ios-unsigned.ipa Payload
 ```
+
+### 用巨魔（TrollStore）侧载（无需 Mac / 签名）
+
+1. 下载 Release 里的 `Montezuma-ios-unsigned.ipa`，传到设备（AirDrop、iCloud 云盘/“文件”
+   App、或局域网 HTTP 都行）。
+2. 在“文件”或分享菜单里选择用 **TrollStore** 打开该 ipa → Install。TrollStore 会
+   在设备上用 ldid 做伪签名，未签名 ipa 可直接安装；无需开发者证书。
+3. 首次启动前，用“文件”App 把游戏目录放到本应用的 `Documents`（`Documents/`、
+   `Documents/game/` 或 `Documents/<任意一层>/`，里面必须有
+   `TheTreasuresofMontezuma.exe` + `Data/` + `Music/` + `bass.dll`）；也可以先启动
+   一次再通过“文件”App 拷进去后重启应用。
+4. 若 TrollStore 提示签名/权限问题：确认设备已开启开发者模式、且 TrollStore 版本
+   支持当前 iOS；本 app 没有特殊 entitlements 需求，普通 app 权限即可运行。
+
+iOS 图标来自游戏 EXE 的图标资源（`platform/ios/icons/AppIcon*.png`，由 CMake 拷进
+`montezuma.app/`，`Info.plist` 的 `CFBundleIcons` 引用）；Android 图标同样来自 EXE
+资源（`mipmap-*/ic_launcher.png` + `mipmap-anydpi-v26` 自适应图标）。
 
 - `CMakeLists.txt` 在 `IOS` 下设 `MACOSX_BUNDLE`、`platform/ios/Info.plist.in`、`MZ_IOS=1`、
   强制 `MONTEZUMA_VK_LINKED=ON`，并链接 `UIKit/Foundation/Metal/OpenGLES/...` 框架。

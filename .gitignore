@@ -27,6 +27,8 @@ compile_commands.json
 montezuma
 
 # --- Local scratch ----------------------------------------------------------
+__pycache__/
+*.pyc
 /work/
 /out/
 *.log

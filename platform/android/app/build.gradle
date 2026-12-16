@@ -24,8 +24,11 @@ android {
         applicationId "org.montezuma.recomp"
         minSdk 24               // Vulkan 1.0 (libvulkan) is API 24+
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        // Overridden by CI from the git tag (MONTEZUMA_VERSION=v0.1.3-pre.1,
+        // MONTEZUMA_VERSION_CODE=git commit count) so the installed APK
+        // carries the pre-release tag's number. Defaults match CMakeLists.txt.
+        versionCode (System.getenv("MONTEZUMA_VERSION_CODE") ?: "1").toInteger()
+        versionName (System.getenv("MONTEZUMA_VERSION") ?: "0.1.3-pre.1")
         ndk {
             // The guest's 4 GB address space needs a 64-bit host; only arm64
             // is built (see docs/BUILD-MOBILE.md).

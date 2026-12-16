@@ -1108,6 +1108,15 @@ int hle_screen_open(const char *title, int fullscreen, int headless) {
     hle_gdi_window_hook = present_gdi;                   /* a GDI game's blit shows, pumping or not (a loading bar) */
     if (headless) return 0;
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");      /* SIGINT and SIGTERM end the process: SDL would make them a close the game can refuse */
+#if defined(__ANDROID__) || defined(MZ_IOS)
+    /* The game is landscape-only. Without this hint SDL's Android backend
+     * calls setOrientation(w, h, resizable=true, hint="") and picks
+     * SCREEN_ORIENTATION_FULL_USER, which leaves the activity in portrait
+     * whenever the phone is portrait-locked (the manifest's sensorLandscape
+     * is overridden by that call). Naming both landscape sides here makes
+     * SDLActivity request SENSOR_LANDSCAPE. */
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
     SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "1"); /* macOS: full screen in its own Space, as apps do */
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "[screen] SDL: %s\n", SDL_GetError()); return -1; }
     /* SDL < 2.0.12 has no per-texture scale mode: this hint, set before the

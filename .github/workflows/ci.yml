@@ -9,7 +9,8 @@
 #   android  libmain.so (NDK r27c) + debug APK (Gradle, JDK 17, SDK 34)
 #   ios      SDL2 static + MoltenVK + unsigned Montezuma.app (macos-latest)
 #   release  on v* tags: publishes the platform packages (Linux x86_64/arm64,
-#            Android APK, iOS unsigned zip) as a public GitHub Release
+#            Android APK, iOS unsigned .ipa) as a GitHub Release; tags with a
+#            suffix (v0.1.3-pre.1) are marked pre-release
 #
 # The generated recompiled tree (src/game/recomp/gen) is not distributed with
 # the repository: it is a copyrighted derivative of the game. The `deps` job
@@ -93,6 +94,14 @@ jobs:
           WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
           WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
         run: bash tools/ci_deps.sh
+      - name: Bring the generated tree up to date with the port patches
+        # The cached/WebDAV tree is the lifted output; these idempotent passes
+        # add the setjmp/EH landing pads and the hand-lifted functions (see
+        # tools/recompile.sh). Running them here means an older WebDAV archive
+        # still gets the current fixes.
+        run: |
+          python3 tools/patch_eh.py --gen src/game/recomp/gen/split
+          python3 tools/patch_dispatch.py --gen src/game/recomp/gen
       - name: "Build on Debian 10 (gcc 8.3, glibc 2.28 baseline)"
         # The project is pure C (C17 + a few GNU extensions, no C++), so
         # Debian 10's gcc 8.3 compiles the tree unchanged. x64 is a native
@@ -161,6 +170,14 @@ jobs:
           WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
           WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
         run: bash tools/ci_deps.sh
+      - name: Bring the generated tree up to date with the port patches
+        # The cached/WebDAV tree is the lifted output; these idempotent passes
+        # add the setjmp/EH landing pads and the hand-lifted functions (see
+        # tools/recompile.sh). Running them here means an older WebDAV archive
+        # still gets the current fixes.
+        run: |
+          python3 tools/patch_eh.py --gen src/game/recomp/gen/split
+          python3 tools/patch_dispatch.py --gen src/game/recomp/gen
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -195,6 +212,11 @@ jobs:
           key: sdl-android-2.30.11-2.22.0-2.13.3-${{ hashFiles('tools/build_sdl_android.sh') }}
       - name: Build SDL stack (SDL2 + freetype + SDL2_ttf)
         run: bash tools/build_sdl_android.sh --ndk "$NDK_DIR" --prefix "$PWD/build/android-deps/prefix" -j2
+      - name: Version from tag
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then V="${GITHUB_REF_NAME#v}"; else V="${MONTEZUMA_VERSION:-0.1.3-pre.dev}"; fi
+          echo "MONTEZUMA_VERSION=$V" >> "$GITHUB_ENV"
+          echo "MONTEZUMA_VERSION_CODE=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
       - name: Build libmain.so (arm64-v8a)
         run: |
           bash tools/build_android.sh --native-only -j2 \
@@ -241,6 +263,14 @@ jobs:
           WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
           WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
         run: bash tools/ci_deps.sh
+      - name: Bring the generated tree up to date with the port patches
+        # The cached/WebDAV tree is the lifted output; these idempotent passes
+        # add the setjmp/EH landing pads and the hand-lifted functions (see
+        # tools/recompile.sh). Running them here means an older WebDAV archive
+        # still gets the current fixes.
+        run: |
+          python3 tools/patch_eh.py --gen src/game/recomp/gen/split
+          python3 tools/patch_dispatch.py --gen src/game/recomp/gen
       - name: Show Xcode version
         run: xcodebuild -version
       - name: Build SDL stack for iOS
@@ -251,12 +281,18 @@ jobs:
             https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar
           tar -xf /tmp/MoltenVK-ios.tar -C "$PWD"
           ls MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a
+      - name: Version from tag
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then V="${GITHUB_REF_NAME#v}"; else V="${MONTEZUMA_VERSION:-0.1.3-pre.dev}"; fi
+          echo "MONTEZUMA_VERSION=$V" >> "$GITHUB_ENV"
+          echo "MONTEZUMA_VERSION_CODE=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
       - name: Configure (Xcode, iOS arm64)
         run: |
           cmake -S . -B build-ios -G Xcode \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DMONTEZUMA_VERSION="$MONTEZUMA_VERSION" \
             -DMONTEZUMA_SDL2_DIR="$PWD/build/ios-deps/prefix" \
             -DMONTEZUMA_VK=ON \
             -DMZ_VK_INCLUDE="$PWD/MoltenVK/MoltenVK/include" \
@@ -270,13 +306,20 @@ jobs:
           test -n "$APP" || { echo "no montezuma.app under build-ios"; exit 1; }
           echo "APP=$APP" >> "$GITHUB_ENV"
           ls -la "$APP"
-      - name: "Package unsigned app (no game data; imported by the user)"
+      - name: "Package unsigned .ipa (Payload/montezuma.app; no game data)"
+        # A .ipa is just a zip with Payload/<name>.app at the root. TrollStore
+        # (and AltStore/Sideloadly) install it directly: TrollStore ad-hoc
+        # signs the binary on device. The app stays unsigned, as before.
         run: |
-          ditto -c -k --keepParent "$APP" Montezuma-ios-unsigned.zip
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry Montezuma-ios-unsigned.ipa Payload
+          unzip -l Montezuma-ios-unsigned.ipa | head -n 12
       - uses: actions/upload-artifact@v4
         with:
           name: ios-app-unsigned
-          path: Montezuma-ios-unsigned.zip
+          path: Montezuma-ios-unsigned.ipa
           if-no-files-found: error
 
   release:
@@ -297,18 +340,21 @@ jobs:
           cp "$(find dist/linux-desktop-x64 -name 'montezuma-linux-x86_64.tar.gz' | head -n 1)" out/
           cp "$(find dist/linux-desktop-arm64 -name 'montezuma-linux-arm64.tar.gz' | head -n 1)" out/
           cp "$(find dist/apk-debug -name '*.apk' | head -n 1)" out/Montezuma-android-arm64-debug.apk
-          cp "$(find dist/ios-app-unsigned -name 'Montezuma-ios-unsigned.zip' | head -n 1)" out/
+          cp "$(find dist/ios-app-unsigned -name 'Montezuma-ios-unsigned.ipa' | head -n 1)" out/
           (cd out && sha256sum * > SHA256SUMS.txt && ls -la)
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           files: out/*
           fail_on_unmatched_files: true
+          # v0.1.3-pre.1 (any tag with a suffix) is a pre-release, not a
+          # finished release: the port is still being brought up.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
-            The Treasures of Montezuma 静态重编译移植（预览构建）。
+            The Treasures of Montezuma 静态重编译移植（预发布构建 pre-release；正式跑通前所有 tag 均为 `vX.Y.Z-pre.N` 预发布）。
 
             - `Montezuma-android-arm64-debug.apk` — Android arm64-v8a，debug 签名，可直接安装。APK **不含游戏数据**：首次启动会弹出文件夹选择器，请选择包含 `TheTreasuresofMontezuma.exe` 的文件夹（Data、Music、bass.dll 与它同目录），应用会把它复制到自己的私有目录；也可以提前用 `adb push` 放到 `Android/data/org.montezuma.recomp/files/game/`。
-            - `Montezuma-ios-unsigned.zip` — iOS arm64 未签名 `montezuma.app`，**不含游戏数据**，需自行签名后安装。通过“文件”App（或 Finder 文件共享）把游戏文件放进本应用的 Documents（`Documents/`、`Documents/game/` 或 `Documents/<文件夹>/`）后启动。
+            - `Montezuma-ios-unsigned.ipa` — iOS arm64 未签名 `.ipa`（`Payload/montezuma.app/`），**不含游戏数据**。**巨魔（TrollStore）设备**：把 ipa 传到设备（AirDrop / 文件 App / `adb` 无关，用 iTunes/Finder 或局域网传输均可）后用 TrollStore 打开即可安装（TrollStore 会在设备上自动伪签名，无需 Mac）；也可用 AltStore / Sideloadly 等自签工具安装。首次启动前/后通过“文件”App 或 Finder 文件共享把游戏文件放进本应用的 Documents（`Documents/`、`Documents/game/` 或 `Documents/<文件夹>/`）后启动。
             - `montezuma-linux-x86_64.tar.gz` / `montezuma-linux-arm64.tar.gz` — Linux 桌面版（x86_64 与 arm64 双架构，`montezuma` + `run-game.sh`，**不含游戏数据**）：`./run-game.sh <游戏目录>`（目录内含 TheTreasuresofMontezuma.exe、Data/、Music/、bass.dll）。在 Debian 10（gcc 8.3 / glibc 2.28）上构建，要求 glibc ≥ 2.28；运行需要 SDL2（libsdl2-2.0-0、libsdl2-ttf-2.0-0）与 Vulkan 1.0 loader（libvulkan1，缺失时回退 CPU 光栅化）。
             - `SHA256SUMS.txt` — 以上文件的校验和。
 

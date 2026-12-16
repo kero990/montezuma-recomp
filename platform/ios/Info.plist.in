@@ -12,8 +12,45 @@
 	<string>6.0</string>
 	<key>CFBundleName</key>
 	<string>@MACOSX_BUNDLE_BUNDLE_NAME@</string>
+	<key>CFBundleDisplayName</key>
+	<string>Montezuma</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<!-- Icons copied into Resources/ by CMakeLists.txt from the game EXE's icon.
+	     CFBundleIconFiles takes base names; SpringBoard appends @2x/@3x. -->
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleIconFiles</key>
+			<array>
+				<string>AppIcon60x60</string>
+			</array>
+		</dict>
+	</dict>
+	<key>CFBundleIcons~ipad</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleIconFiles</key>
+			<array>
+				<string>AppIcon60x60</string>
+				<string>AppIcon76x76</string>
+				<string>AppIcon83.5x83.5</string>
+			</array>
+		</dict>
+	</dict>
+	<key>MinimumOSVersion</key>
+	<string>13.0</string>
+	<key>UIDeviceFamily</key>
+	<array>
+		<integer>1</integer>
+		<integer>2</integer>
+	</array>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>iPhoneOS</string>
+	</array>
 	<key>CFBundleShortVersionString</key>
 	<string>@MACOSX_BUNDLE_SHORT_VERSION_STRING@</string>
 	<key>CFBundleVersion</key>

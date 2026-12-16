@@ -19,7 +19,14 @@
 # =============================================================================
 
 cmake_minimum_required(VERSION 3.20)
-project(montezuma_recomp VERSION 0.1.0 LANGUAGES C)
+project(montezuma_recomp VERSION 0.1.3 LANGUAGES C)
+
+# Version string shown in the startup log and in the mobile bundle metadata.
+# Until the port is playable end to end every release is a pre-release tag
+# (v0.1.3-pre.1, v0.1.3-pre.2, ...); CI marks those GitHub releases as
+# pre-releases. Override with -DMONTEZUMA_VERSION=... for a tag build.
+set(MONTEZUMA_VERSION "${PROJECT_VERSION}-pre.1" CACHE STRING
+    "Port version string (the git tag is v<MONTEZUMA_VERSION>)")
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -303,6 +310,11 @@ target_include_directories(montezuma PRIVATE
     "${VENDOR_DIR}"
     "${GEN_DIR}"
 )
+# Version string only for main.c's startup log. A source-file property keeps
+# the compile flags of the 433 lifted translation units byte-identical to the
+# tested build (changing them would rebuild everything for nothing).
+set_source_files_properties("${CMAKE_SOURCE_DIR}/src/main.c" PROPERTIES
+    COMPILE_DEFINITIONS "MONTEZUMA_VERSION=\"${MONTEZUMA_VERSION}\"")
 if(MONTEZUMA_VK)
     if(MZ_VK_INCLUDE)
         target_include_directories(montezuma PRIVATE "${MZ_VK_INCLUDE}")
@@ -457,7 +469,16 @@ if(IOS)
         MACOSX_BUNDLE TRUE
         MACOSX_BUNDLE_BUNDLE_NAME "Montezuma"
         MACOSX_BUNDLE_GUI_IDENTIFIER "org.montezuma.recomp"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${MONTEZUMA_VERSION}"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/platform/ios/Info.plist.in")
+    # App icons (from the game EXE's RT_GROUP_ICON) into Montezuma.app/.
+    file(GLOB IOS_ICONS "${CMAKE_SOURCE_DIR}/platform/ios/icons/*.png")
+    if(IOS_ICONS)
+        set_source_files_properties(${IOS_ICONS} PROPERTIES
+            MACOSX_PACKAGE_LOCATION "Resources")
+        target_sources(montezuma PRIVATE ${IOS_ICONS})
+    endif()
     # What SDL2's own iOS apps link. Add/remove here if the Mac build names a
     # missing symbol; this list has not been exercised on a Mac yet.
     # IOSurface/IOKit/Accelerate: what MoltenVK's static library references.
