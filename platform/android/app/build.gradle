@@ -49,6 +49,15 @@ android {
     lint {
         abortOnError false
     }
+    // The lifted code is huge (libmain.so ~380 MB, mostly .text).  Store the
+    // native libraries compressed in the APK (extracted on install): the
+    // download drops from ~395 MB to ~75 MB, which matters for release
+    // distribution.  Install footprint is unchanged (the .so is extracted).
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
 }
 
 dependencies {
