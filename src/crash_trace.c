@@ -10,6 +10,13 @@
  *
  * Install with crash_trace_install() from main().
  */
+#if defined(__APPLE__)
+/* Darwin's <ucontext.h> only declares the (deprecated) routines when
+ * _XOPEN_SOURCE is defined. */
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#endif
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
@@ -19,8 +26,8 @@
                          * <bits/sigstksz.h> on glibc >= 2.40 */
 #include <string.h>
 #include <ucontext.h>
-#if !defined(__ANDROID__)
-#include <execinfo.h>   /* backtrace(); bionic has no execinfo */
+#if !defined(__ANDROID__) && !defined(MZ_IOS)
+#include <execinfo.h>   /* backtrace(); bionic has no execinfo, iOS SDK neither */
 #endif
 #include "win32hle.h"   /* hle_ptr() */
 
@@ -66,6 +73,14 @@ static void handler(int sig, siginfo_t *si, void *uc) {
                 (void *)(uintptr_t)u->uc_mcontext.gregs[REG_RIP],
                 (void *)(uintptr_t)u->uc_mcontext.gregs[REG_RSP],
                 (void *)(uintptr_t)u->uc_mcontext.gregs[REG_RBP]);
+#elif defined(__aarch64__) && defined(__APPLE__)
+        /* Darwin: uc_mcontext is a pointer to __darwin_mcontext64 and the
+         * arm64 thread state uses __pc/__sp/__lr/__x[] (unlike Linux). */
+        fprintf(stderr, "[HOST PC] pc=%p sp=%p fp=%p lr=%p\n",
+                (void *)(uintptr_t)u->uc_mcontext->__ss.__pc,
+                (void *)(uintptr_t)u->uc_mcontext->__ss.__sp,
+                (void *)(uintptr_t)u->uc_mcontext->__ss.__x[29],
+                (void *)(uintptr_t)u->uc_mcontext->__ss.__lr);
 #elif defined(__aarch64__)
         fprintf(stderr, "[HOST PC] pc=%p sp=%p fp=%p lr=%p\n",
                 (void *)(uintptr_t)u->uc_mcontext.pc,
@@ -76,8 +91,8 @@ static void handler(int sig, siginfo_t *si, void *uc) {
         fprintf(stderr, "[HOST PC] (no register dump for this architecture)\n");
 #endif
         fprintf(stderr, "[HOST BT] (innermost first):\n");
-#if defined(__ANDROID__)
-        fprintf(stderr, "  (no host backtrace on Android: HOST PC above is the fault site)\n");
+#if defined(__ANDROID__) || defined(MZ_IOS)
+        fprintf(stderr, "  (no host backtrace on this platform: HOST PC above is the fault site)\n");
 #else
         void *bt[24];
         int n = backtrace(bt, 24);
