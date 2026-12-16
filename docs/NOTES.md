@@ -120,8 +120,30 @@ un4seen 确实有 Linux 版 BASS（`libbass.so`），但对这个移植没有帮
 | `HLE_PRESENTTRACE` | 每秒帧数、最长停顿 |
 | `MONTEZUMA_PERF` / `MONTEZUMA_PERF_EVERY` | 分阶段帧耗时与每帧 GPU 提交数（性能基线） |
 | `MONTEZUMA_VK_STATS` | Vulkan 后端的 shader/纹理缓存命中计数 |
+| `NATIVE32_TRACE_EH=1` | guest C++ 异常：`RaiseException(0xE06D7363)` 的抛出类型、命中的 catch 帧/funclet、是否恢复成功 |
+| `HLE_EXCDUMP=1` | 未处理的 guest 异常：打印 ExceptionInformation（magic / 对象 / ThrowInfo） |
 | `HLE_BOOT_PERMISSIVE=1` | 未实现导入变自报名字 stub（默认开） |
 | `HLE_KEEPALIVE=1` | 窗口关闭不退出（远程会话断开后还能回来） |
+
+## guest C++ 异常（MSVC EH）
+
+- 游戏用 VC6 静态 CRT 的 `_CxxThrowException` → `RaiseException(0xE06D7363)` 做正常控制流
+  （典型：`Quest.sav` 不存在时 `throw 0`，由 `catch (int code)` 记日志并返回 0）。
+- `vendor/win32hle/eh32.c` 从 guest 的 `fs:[0]` 链和 FuncInfo 表直接分发：找到覆盖当前
+  state 的 try/catch 后执行 unwind，再调用 catch funclet（返回 continuation 地址）。
+- lifter 常把 catch funclet 的代码内联进宿主函数体（不注册成独立函数），而它返回的
+  continuation（如 `0x004A5A56`）反倒注册了。因此需要两件事配合：
+  1. funclet 本身进分发表：`src/montezuma_patch.c` 手写 lift（如 `sub_004A5A3A`），
+     `tools/patch_dispatch.py` 会在重新生成后自动注册；
+  2. 宿主函数有 EH 落地垫：`tools/patch_eh.py` 在 `sub_004A4A80` 插入 setjmp 垫，
+     被 longjmp 回来后在垫里调用 continuation 函数（它负责恢复 `fs:[0]`/callee-saved
+     寄存器并 `ret 4`），然后从宿主函数返回。
+- 这两步都在生成树里，所以 CI 在恢复/下载 `gen.tar.gz` 后会重跑两个 patch 脚本
+  （幂等；旧版垫会被升级）。
+- 其余 8–9 个 FuncInfo 的 catch funclet 尚未手写 lift；若之后有别的路径抛异常崩溃，
+  先在崩溃日志的 `[ICALL]` 里找 `RaiseException <- 0x00590D84`，再用
+  `NATIVE32_TRACE_EH=1` 看命中的 FuncInfo，按同样套路补一个手写 funclet + SITES
+  条目即可。
 
 ## 反汇编 / lift 侧
 
