@@ -20,12 +20,16 @@
 
 cmake_minimum_required(VERSION 3.20)
 project(montezuma_recomp VERSION 0.1.3 LANGUAGES C)
+if(IOS)
+    # platform/ios/mz_ios_ui.m (import guide + device log) is Objective-C.
+    enable_language(OBJC)
+endif()
 
 # Version string shown in the startup log and in the mobile bundle metadata.
 # Until the port is playable end to end every release is a pre-release tag
-# (v0.1.3-pre.2, v0.1.3-pre.2, ...); CI marks those GitHub releases as
-# pre-releases. Override with -DMONTEZUMA_VERSION=... for a tag build.
-set(MONTEZUMA_VERSION "${PROJECT_VERSION}-pre.1" CACHE STRING
+# (v0.1.3-pre.1, v0.1.3-pre.2, v0.1.3-pre.3, ...); CI marks those GitHub
+# releases as pre-releases. Override with -DMONTEZUMA_VERSION=... for a tag build.
+set(MONTEZUMA_VERSION "${PROJECT_VERSION}-pre.3" CACHE STRING
     "Port version string (the git tag is v<MONTEZUMA_VERSION>)")
 
 set(CMAKE_C_STANDARD 17)
@@ -472,12 +476,24 @@ if(IOS)
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${MONTEZUMA_VERSION}"
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/platform/ios/Info.plist.in")
-    # App icons (from the game EXE's RT_GROUP_ICON) into Montezuma.app/.
-    file(GLOB IOS_ICONS "${CMAKE_SOURCE_DIR}/platform/ios/icons/*.png")
-    if(IOS_ICONS)
-        set_source_files_properties(${IOS_ICONS} PROPERTIES
+    # Native UIKit helpers: the in-app game-file import guide and stderr ->
+    # Documents/montezuma.log (platform/ios/mz_ios_ui.m, ARC).
+    set(_mz_ios_ui "${CMAKE_SOURCE_DIR}/platform/ios/mz_ios_ui.m")
+    target_sources(montezuma PRIVATE "${_mz_ios_ui}")
+    set_source_files_properties("${_mz_ios_ui}" PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc")
+    # App icon: asset catalog compiled by Xcode's actool into Assets.car; the
+    # Info.plist selects it with CFBundleIconName=AppIcon.
+    set_target_properties(montezuma PROPERTIES
+        XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon"
+        XCODE_ATTRIBUTE_CLANG_ENABLE_OBJC_ARC "YES")
+    set(_mz_ios_assets "${CMAKE_SOURCE_DIR}/platform/ios/Assets.xcassets")
+    if(IS_DIRECTORY "${_mz_ios_assets}")
+        target_sources(montezuma PRIVATE "${_mz_ios_assets}")
+        set_source_files_properties("${_mz_ios_assets}" PROPERTIES
             MACOSX_PACKAGE_LOCATION "Resources")
-        target_sources(montezuma PRIVATE ${IOS_ICONS})
+    else()
+        message(WARNING "missing ${_mz_ios_assets}: the app will have no icon")
     endif()
     # What SDL2's own iOS apps link. Add/remove here if the Mac build names a
     # missing symbol; this list has not been exercised on a Mac yet.

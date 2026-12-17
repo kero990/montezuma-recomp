@@ -16,27 +16,27 @@
 	<string>Montezuma</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
-	<!-- Icons copied into Resources/ by CMakeLists.txt from the game EXE's icon.
-	     CFBundleIconFiles takes base names; SpringBoard appends @2x/@3x. -->
-	<key>CFBundleIcons</key>
+	<!-- App icon: platform/ios/Assets.xcassets (AppIcon.appiconset) is compiled
+	     by Xcode's actool into Assets.car; CFBundleIconName names the set. -->
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
+	<!-- iOS 13+ scene lifecycle (required for apps linked against the iOS 26
+	     SDK, Apple TN3187).  The scene delegate lives in SDL2 (patched by
+	     tools/patch_sdl2_ios.py); it runs SDL_main once the scene connects. -->
+	<key>UIApplicationSceneManifest</key>
 	<dict>
-		<key>CFBundlePrimaryIcon</key>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
 		<dict>
-			<key>CFBundleIconFiles</key>
+			<key>UIWindowSceneSessionRoleApplication</key>
 			<array>
-				<string>AppIcon60x60</string>
-			</array>
-		</dict>
-	</dict>
-	<key>CFBundleIcons~ipad</key>
-	<dict>
-		<key>CFBundlePrimaryIcon</key>
-		<dict>
-			<key>CFBundleIconFiles</key>
-			<array>
-				<string>AppIcon60x60</string>
-				<string>AppIcon76x76</string>
-				<string>AppIcon83.5x83.5</string>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default Configuration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>SDLUIKitSceneDelegate</string>
+				</dict>
 			</array>
 		</dict>
 	</dict>
@@ -61,6 +61,8 @@
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiresFullScreen</key>
+	<true/>
+	<key>UIStatusBarHidden</key>
 	<true/>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>

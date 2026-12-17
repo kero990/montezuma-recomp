@@ -1116,6 +1116,11 @@ int hle_screen_open(const char *title, int fullscreen, int headless) {
      * is overridden by that call). Naming both landscape sides here makes
      * SDLActivity request SENSOR_LANDSCAPE. */
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#if defined(MZ_IOS) && defined(SDL_HINT_IOS_HIDE_HOME_INDICATOR)
+    /* Hide the home indicator and defer system edge gestures: the game fills
+     * the whole screen. */
+    SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
+#endif
 #endif
     SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "1"); /* macOS: full screen in its own Space, as apps do */
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "[screen] SDL: %s\n", SDL_GetError()); return -1; }
@@ -1128,6 +1133,20 @@ int hle_screen_open(const char *title, int fullscreen, int headless) {
                              SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)
                              | (hle_screen_gl == 2 ? SDL_WINDOW_VULKAN : hle_screen_gl ? SDL_WINDOW_OPENGL : 0));
     if (!g_win) { fprintf(stderr, "[screen] window: %s\n", SDL_GetError()); return -1; }
+#if defined(__ANDROID__) || defined(MZ_IOS)
+    /* SDLActivity starts with its non-fullscreen window style (status bar and
+     * navigation bar visible).  SDL_WINDOW_FULLSCREEN_DESKTOP maps to
+     * Android_JNI_SetWindowStyle(true) -> setWindowStyle(true), which applies
+     * immersive-sticky flags and hides both bars; SDLActivity re-hides them
+     * when the user swipes them back.  On iOS it sets the fullscreen window
+     * flags, so SDL's view controller hides the status bar and home
+     * indicator and the game fills the display. */
+    if (SDL_SetWindowFullscreen(g_win, SDL_WINDOW_FULLSCREEN_DESKTOP) == 0) {
+        g_fullscreen = 1;
+    } else {
+        fprintf(stderr, "[screen] fullscreen: %s\n", SDL_GetError());
+    }
+#endif
     if (hle_screen_gl) {                                 /* the host's GL layer draws; no SDL renderer */
         SDL_ShowCursor(SDL_DISABLE);
         hle_cursor_hook = warp;

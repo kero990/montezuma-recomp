@@ -9,7 +9,7 @@
 | 平台 | 状态 | 说明 |
 |---|---|---|
 | Android arm64-v8a | **已跑通**：本机（WSL1 + NDK r27c）与 GitHub Actions 都编译链接出 `libmain.so`；Actions 上 Gradle 打出 debug APK（artifact `apk-debug`） | APK **不含游戏数据**：首次启动弹出系统文件夹选择器，用户导入后复制到应用私有目录（`GameImporter.java`）；Gradle 只打包（不调 NDK/CMake）；启动图标继承游戏 EXE 图标（`mipmap-*` + v26 自适应图标），强制横屏（`SDL_HINT_ORIENTATIONS` + manifest `sensorLandscape`） |
-| iOS arm64 | **已跑通**：GitHub Actions `macos-latest`（Xcode 26.6）编出无签名 `montezuma.app` 并打成 `Montezuma-ios-unsigned.ipa`（artifact `ios-app-unsigned`） | 应用包**不含游戏数据**：用户通过“文件”App / Finder 文件共享把游戏放进 Documents；`.ipa` 可用巨魔（TrollStore）直接安装（自动伪签名），见下文；需要 Mac + Xcode + iOS 版 SDL2 静态库 + MoltenVK 才能自行构建；真机运行未验证 |
+| iOS arm64 | **可编译打包，真机待复测**：GitHub Actions `macos-latest`（Xcode 26.6）编出无签名 `montezuma.app` 并打成 `Montezuma-ios-unsigned.ipa`（artifact `ios-app-unsigned`） | 应用包**不含游戏数据**：首次启动显示原生导入引导页（步骤说明 + “打开文件 App” + “重新检查”），用户通过“文件”App / Finder 文件共享把游戏放进 Documents 后点“重新检查”；`.ipa` 可用巨魔（TrollStore）直接安装（自动伪签名），见下文；已接入 iOS 13+ UIScene 生命周期（iOS 26 SDK 强制要求，`tools/patch_sdl2_ios.py` 给 SDL2 打补丁）、图标用 `Assets.xcassets`，日志写到 `Documents/montezuma.log`；需要 Mac + Xcode + iOS 版 SDL2 静态库 + MoltenVK 才能自行构建 |
 | Linux 桌面 | 既有路径不变；Release 改为 Debian 10（gcc 8.3 / glibc 2.28）构建 x86_64 + arm64 双架构 | Android/iOS 的改动全部在 `#if ANDROID/APPLE/MZ_IOS` 或 `mz_platform.c` 末尾；CI 里用 lavapipe 跑 `test_vk_offscreen`；两架构二进制所需 glibc 符号版本 ≤ 2.27 |
 
 ## 代码层面已经做了的适配
@@ -40,9 +40,20 @@
     `game/` 或 `game/<子目录>/`（用户选到上一级文件夹的情况）。
   - iOS：检查 `$HOME/Documents/`、`Documents/game/` 及一层子目录（用户把游戏文件
     放进“文件”App 里本应用的 Documents 即可，原地读写，存档也写在那里）；
-    找不到时用 `SDL_ShowSimpleMessageBox` 显示中文导入说明。注意 SDL2 的
-    `SDL_GetPrefPath()` 在 iOS 返回的是 `Library/Application Support/...`（Files
-    App 不可见），所以这里直接用 `HOME/Documents`。
+    找不到时显示原生 UIKit 导入引导页（`platform/ios/mz_ios_ui.m`）：说明两种拷贝
+    方法，提供“打开‘文件’App”“重新检查”“退出”按钮；用户拷贝完成后点“重新检查”
+    立即重新扫描，无需重启。注意 SDL2 的 `SDL_GetPrefPath()` 在 iOS 返回的是
+    `Library/Application Support/...`（Files App 不可见），所以这里直接用
+    `HOME/Documents`。stderr 重定向到 `Documents/montezuma.log`，真机无 Xcode 也能看
+    启动日志。
+  - iOS 生命周期：Info.plist 声明 `UIApplicationSceneManifest`（scene delegate 为
+    `SDLUIKitSceneDelegate`）。`tools/build_sdl_ios.sh` 在编译 SDL2 2.30.11 前用
+    `tools/patch_sdl2_ios.py` 给 SDL2 打补丁：新增 `SDLUIKitSceneDelegate`
+    （`scene:willConnectToSession:options:` 里启动 `SDL_main`）、
+    `SDL_UIKitGetWindowScene()`，窗口/消息框改用 `initWithWindowScene:` 挂到当前
+    scene。这是 Xcode 26 / iOS 26 SDK 的硬性要求（Apple TN3187：未迁到 UIScene 的
+    应用会在启动时被系统终止，表现为“不加载资源直接闪退”）；旧版无 scene 清单的
+    Info.plist 仍走旧路径。
   - 两者都保留 `assets/game` / `<bundle>/game` 的打包回退（供开发者自测），
     但 CI 与正式产物不会打包它。
   - 移动端 `argc < 2` 不再报 usage。
@@ -232,22 +243,27 @@ zip -qry Montezuma-ios-unsigned.ipa Payload
    App、或局域网 HTTP 都行）。
 2. 在“文件”或分享菜单里选择用 **TrollStore** 打开该 ipa → Install。TrollStore 会
    在设备上用 ldid 做伪签名，未签名 ipa 可直接安装；无需开发者证书。
-3. 首次启动前，用“文件”App 把游戏目录放到本应用的 `Documents`（`Documents/`、
+3. 首次启动后会显示“需要导入游戏文件”引导页：按页面说明用“文件”App（或电脑上的
+   Finder / iTunes 文件共享）把游戏目录放到本应用的 `Documents`（`Documents/`、
    `Documents/game/` 或 `Documents/<任意一层>/`，里面必须有
-   `TheTreasuresofMontezuma.exe` + `Data/` + `Music/` + `bass.dll`）；也可以先启动
-   一次再通过“文件”App 拷进去后重启应用。
+   `TheTreasuresofMontezuma.exe` + `Data/` + `Music/` + `bass.dll`），然后回到应用点
+   “重新检查”即可，无需重启；也可点“打开‘文件’App”直接跳转。启动日志在
+   `Documents/montezuma.log`。
 4. 若 TrollStore 提示签名/权限问题：确认设备已开启开发者模式、且 TrollStore 版本
    支持当前 iOS；本 app 没有特殊 entitlements 需求，普通 app 权限即可运行。
 
-iOS 图标来自游戏 EXE 的图标资源（`platform/ios/icons/AppIcon*.png`，由 CMake 拷进
-`montezuma.app/`，`Info.plist` 的 `CFBundleIcons` 引用）；Android 图标同样来自 EXE
-资源（`mipmap-*/ic_launcher.png` + `mipmap-anydpi-v26` 自适应图标）。
+iOS 图标来自游戏 EXE 的图标资源，放在 `platform/ios/Assets.xcassets/AppIcon.appiconset`
+（iPhone/iPad 全套尺寸 + 1024 营销图标），由 CMake 交给 Xcode 的 `actool` 编成
+`Assets.car`，`Info.plist` 用 `CFBundleIconName=AppIcon` 引用；Android 图标同样来自
+EXE 资源（`mipmap-*/ic_launcher.png` + `mipmap-anydpi-v26` 自适应图标）。
 
 - `CMakeLists.txt` 在 `IOS` 下设 `MACOSX_BUNDLE`、`platform/ios/Info.plist.in`、`MZ_IOS=1`、
+  `enable_language(OBJC)`，编入 `platform/ios/mz_ios_ui.m`（ARC，导入引导 + 日志），
+  把 `Assets.xcassets` 以 `ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon` 加入 target，
   强制 `MONTEZUMA_VK_LINKED=ON`，并链接 `UIKit/Foundation/Metal/OpenGLES/...` 框架。
 - `PlatformSDL.cmake` 在 `IOS` 下只找 `.a`，并把 `libSDL2main.a` 挂到 `SDL2::SDL2` 上。
 - `mz_vk.c` 的 `MZ_VK_LINKED` 分支用 `&vkGetInstanceProcAddr`，实例扩展包含
   `VK_EXT_metal_surface`；`SDL_Vulkan_CreateSurface` 在 iOS 上即 WS/UIView 表面。
 - 编译/打包已由 CI 验证（Xcode 26.6 / iOS SDK 26.5 / MoltenVK 1.4.2 静态库）。
-  未验证项：MoltenVK 运行期与 `mz_vk_backend.c` 的着色器/管线特性要求、真机上的
-  `SDL_MAIN_NEEDED` 启动、Xcode 签名（团队/描述文件）与真机运行。
+  真机运行待复测：MoltenVK 运行期与 `mz_vk_backend.c` 的着色器/管线特性要求、UIScene
+  生命周期下 SDL2 的启动/旋转、导入引导页，以及 Xcode 签名（团队/描述文件）。

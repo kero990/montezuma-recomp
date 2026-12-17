@@ -143,6 +143,13 @@ int main(int argc, char **argv) {
     if (getenv("MONTEZUMA_GL")) {
         const char *v = getenv("MONTEZUMA_GL");
         hle_screen_gl = (v[0] == '2') ? 2 : 1;   /* 1 = OpenGL, 2 = Vulkan */
+    } else {
+        /* The Vulkan backend presents straight to the window, so the SDL
+         * window must be created with SDL_WINDOW_VULKAN.  Without it
+         * SDL_Vulkan_CreateSurface() fails and every frame would have to be
+         * read back to the CPU for the software presenter. */
+        const char *be = getenv("MONTEZUMA_RENDER_BACKEND");
+        if (be && !strcmp(be, "vk")) hle_screen_gl = 2;
     }
 
     /* HLE_TRACE=1 logs every HLE shim as it is dispatched (win32hle's own

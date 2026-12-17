@@ -379,7 +379,13 @@ const char *mz_platform_game_exe(const char *arg) {
 #include <SDL2/SDL_filesystem.h>
 #include <SDL2/SDL_messagebox.h>
 
-void mz_platform_log_init(void) {}
+/* platform/ios/mz_ios_ui.m (Objective-C, compiled into the app bundle). */
+void mz_ios_log_init(void);
+int mz_ios_show_import_guide(const char *documents_path);
+
+void mz_platform_log_init(void) {
+    mz_ios_log_init();
+}
 
 static int copy_tree(const char *src, const char *dst) {
     struct stat st;
@@ -457,17 +463,16 @@ const char *mz_platform_game_exe(const char *arg) {
         }
     }
 
-    /* 3. nothing there: tell the user how to import it */
-    fprintf(stderr, "[platform] no game data in %s\n", docs);
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,
-        "需要导入游戏文件",
-        "请通过“文件”App（或电脑上的 Finder / iTunes 文件共享）把原版游戏文件放进本应用的"
-        "“我的 iPhone > Montezuma”文件夹（即 Documents）：\n\n"
-        "TheTreasuresofMontezuma.exe、Data、Music、bass.dll 放在 Documents 或 "
-        "Documents/game 下均可。\n\n"
-        "放好后重新打开应用。",
-        NULL);
-    return NULL;
+    /* 3. nothing there: guide the user through copying the game files, then
+     *    re-check when they tap the retry button (native UIKit screen in
+     *    platform/ios/mz_ios_ui.m).  The alert is attached to the same
+     *    UIWindowScene as the app: SDL's message box predates UIScene. */
+    for (;;) {
+        fprintf(stderr, "[platform] no game data in %s\n", docs);
+        fflush(stderr);
+        if (!mz_ios_show_import_guide(docs)) return NULL;
+        if (find_exe_in(docs, exe, sizeof exe)) return exe;
+    }
 }
 
 #endif /* MZ_IOS */

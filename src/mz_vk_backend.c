@@ -19,6 +19,7 @@
 #include "mz_tex_fmt.h"
 #include "mz_tex_handle.h"
 #include "mz_vk.h"          /* ABI sizes + draw description; no Vulkan headers */
+#include "mz_perf.h"
 #include "win32hle.h"
 
 #ifdef MZ_WITH_VK
@@ -47,6 +48,7 @@ typedef struct {
     uint32_t vs_len;
     const uint8_t *ps;
     uint32_t ps_len;
+    uint64_t vs_key, ps_key;   /* mz_sg_code_key() of vs / ps, computed once */
 } vk_cache_ent_t;
 
 typedef struct {
@@ -68,15 +70,23 @@ typedef struct {
     size_t rgba_cap;
     uint8_t *texbuf;
     size_t texbuf_cap;
-    /* Content cache for the converted RGBA8 texture (r23).  The guest writes
-     * directly into its surface, so validity is proven by memcmp()ing the
-     * original bytes; an unchanged surface skips both the format conversion
-     * and the whole-texture memcmp/memcpy in tex_key_for(). */
-    uint8_t *texsrc;
-    size_t texsrc_cap, texsrc_len;
-    uint32_t texsrc_pixel_va, texsrc_w, texsrc_h, texsrc_pitch, texsrc_fmt;
-    uint64_t texsrc_key;
-    int tex_valid;
+    /* Small content-validated cache of converted textures.  The game cycles
+     * through many textures every frame; keeping only the last one converted
+     * (and re-allocated its upload key) on every switch, which showed up as
+     * ~80 us per triangle.  Each entry keeps the guest source bytes for a
+     * memcmp validity check and the RGBA8 copy handed to the GPU. */
+    struct vk_tex_cache_ent {
+        uint32_t pixel_va, w, h, pitch, fmt;
+        uint8_t *src;
+        size_t src_len;
+        uint8_t *rgba;
+        size_t rgba_len;
+        uint64_t key;
+        uint64_t used;
+        uint64_t used_frame;
+    } tex_cache[12];
+    uint32_t tex_cache_count;
+    uint64_t tex_tick, tex_frame, texkey_next;
     /* Last generated shader programs: consecutive triangles nearly always
      * share the entire render state, so the SM2 generator can be skipped. */
     int sg_valid;
@@ -92,15 +102,12 @@ typedef struct {
     uint64_t gpu_draws, cpu_fallback, cache_miss, probe_draws, gen_failures;
     /* r23 optimisation counters, printed with MONTEZUMA_VK_STATS=1 */
     uint64_t tex_hit, tex_conv, sg_hit, sg_gen;
+    /* per-section CPU time (stats_on only): shaders, texture, prepare, record */
+    uint64_t t_sh, t_tex, t_pack, t_draw, t_draws;
     /* swapchain presentation (optional) */
     int present_tried, present_ok;
     uint32_t pres_w, pres_h;
     uint64_t presents;
-    /* last converted texture, for content-keyed upload dedup (r22) */
-    uint8_t *lastex;
-    size_t lastex_cap;
-    uint32_t lastex_w, lastex_h;
-    uint64_t lastex_key, texkey_next;
 } vk_be_t;
 
 static vk_be_t g;
@@ -348,6 +355,8 @@ static void cache_parse(const uint8_t *b, size_t n, int owned) {
         g.cache[g.ncache].vs_len = vl;
         g.cache[g.ncache].ps = p + vl;
         g.cache[g.ncache].ps_len = pl;
+        g.cache[g.ncache].vs_key = mz_sg_code_key(p, vl);
+        g.cache[g.ncache].ps_key = mz_sg_code_key(p + vl, pl);
         ++g.ncache;
         p += vl + pl;
     }
@@ -405,28 +414,35 @@ static void cache_load(void) {
 /* Texture and vertex conversion                                       */
 /* ------------------------------------------------------------------ */
 
-/* Convert the bound surface into top-down RGBA8 for the GPU sampler.  The
- * pixel work lives in mz_tex_fmt (covered by test_tex_fmt); this function only
- * resolves the guest handle, sizes the scratch buffer and applies the
- * fallback.  Unsupported formats used to become a white 1x1 block in the GPU
- * path even though the CPU raster decoded them -- masks (L8/A8) and the
- * non-RGB565 16-bit formats were the visible casualties. */
-static uint64_t tex_key_for(const uint8_t *tex, uint32_t w, uint32_t h);
+/* Content key for the upload dedup: two textures with identical RGBA8 bytes
+ * share a key (so the GPU uploads them once); any change gets a fresh key.
+ * Only called on conversion, so the linear scan over the small cache is fine. */
+static uint64_t tex_key_for(const uint8_t *tex, uint32_t w, uint32_t h,
+                            const struct vk_tex_cache_ent *self) {
+    size_t n = (size_t)w * h * 4;
+    uint32_t i;
+    for (i = 0; i < g.tex_cache_count; ++i) {
+        const struct vk_tex_cache_ent *t = &g.tex_cache[i];
+        if (t == self || !t->rgba || t->w != w || t->h != h || t->rgba_len != n) continue;
+        if (memcmp(t->rgba, tex, n) == 0) return t->key;
+    }
+    if (++g.texkey_next == 0) ++g.texkey_next;   /* 0 means "always upload" */
+    return g.texkey_next;
+}
 
 /* Resolve the bound surface to top-down RGBA8 *and* its upload key.
  *
- * Before r23 every triangle re-converted the whole surface and ran
- * tex_key_for() (a whole-image memcmp + memcpy) even when the guest had not
- * touched a single texel.  We now keep a copy of the original guest bytes and
- * prove they are unchanged with one memcmp; only a real change re-converts and
- * re-keys.  Dynamic surfaces (render targets, animated textures) still update
- * on every frame because their bytes differ. */
+ * A small LRU cache (g.tex_cache) keeps the converted image and a copy of the
+ * guest source bytes per surface.  A hit is one memcmp() of the source bytes;
+ * only an actual pixel change re-converts, and only a new content gets a new
+ * key, so unchanged textures upload to the GPU once and stay cached there. */
 static const uint8_t *texture_rgba(const mz_draw_cmd_t *cmd,
                                    uint32_t *w, uint32_t *h,
                                    uint64_t *out_key) {
     static const uint8_t white[4] = { 255, 255, 255, 255 };
     const mz_tex_entry_t *e = cmd->st.texture ? mz_tex_find(cmd->st.texture) : NULL;
-    uint32_t fmt;
+    struct vk_tex_cache_ent *te = NULL;
+    uint32_t fmt, i;
     size_t need, srcn;
     const uint8_t *src;
 
@@ -440,80 +456,92 @@ static const uint8_t *texture_rgba(const mz_draw_cmd_t *cmd,
     src = (const uint8_t *)hle_ptr(e->pixel_va);
     if (!src) goto white_fallback;
     srcn = (size_t)e->pitch * e->h;
+    if (!e->pitch || !srcn || srcn > (size_t)64u * 1024u * 1024u) goto white_fallback;
 
-    if (g.tex_valid && e->pitch && srcn == g.texsrc_len &&
-        g.texsrc_pixel_va == e->pixel_va && g.texsrc_fmt == fmt &&
-        g.texsrc_w == e->w && g.texsrc_h == e->h && g.texsrc_pitch == e->pitch &&
-        memcmp(g.texsrc, src, srcn) == 0) {
+    for (i = 0; i < g.tex_cache_count; ++i) {
+        struct vk_tex_cache_ent *t = &g.tex_cache[i];
+        if (!t->rgba || t->pixel_va != e->pixel_va || t->fmt != fmt ||
+            t->w != e->w || t->h != e->h || t->pitch != e->pitch ||
+            t->src_len != srcn)
+            continue;
+        te = t;
+        /* Validate against guest memory once per frame per surface: the
+         * source can be large, and re-memcmp()ing it for every triangle was
+         * the single biggest CPU cost of the GPU path.  A surface modified
+         * after its first draw this frame is picked up on the next frame. */
+        if (t->used_frame == g.tex_frame || memcmp(t->src, src, srcn) == 0) {
+            *w = t->w;
+            *h = t->h;
+            *out_key = t->key;
+            t->used = ++g.tex_tick;
+            t->used_frame = g.tex_frame;
+            if (g.stats_on) ++g.tex_hit;
+            return t->rgba;
+        }
+        break;                 /* same surface, changed pixels: reuse slot */
+    }
+    if (!te) {
+        int slot = -1;
+        for (i = 0; i < g.tex_cache_count; ++i)
+            if (!g.tex_cache[i].rgba) { slot = (int)i; break; }
+        if (slot < 0 && g.tex_cache_count < (uint32_t)(sizeof g.tex_cache / sizeof g.tex_cache[0]))
+            slot = (int)g.tex_cache_count++;
+        if (slot < 0) {
+            uint64_t oldest = 0;
+            int victim = -1;
+            for (i = 0; i < g.tex_cache_count; ++i) {
+                struct vk_tex_cache_ent *t = &g.tex_cache[i];
+                if (t->used_frame == g.tex_frame) continue;
+                if (victim < 0 || t->used < oldest) { victim = (int)i; oldest = t->used; }
+            }
+            if (victim < 0) victim = 0;   /* all used this frame: evict oldest */
+            slot = victim;
+        }
+        te = &g.tex_cache[slot];
+        need = (size_t)e->w * e->h * 4;
+        if (need > te->rgba_len) {
+            uint8_t *n = (uint8_t *)realloc(te->rgba, need);
+            if (!n) { te->rgba = NULL; te->rgba_len = 0; goto white_fallback; }
+            te->rgba = n;
+            te->rgba_len = need;
+        }
+        if (srcn > te->src_len) {
+            uint8_t *n = (uint8_t *)realloc(te->src, srcn);
+            if (!n) { free(te->rgba); te->rgba = NULL; te->rgba_len = 0; te->src_len = 0; goto white_fallback; }
+            te->src = n;
+            te->src_len = srcn;
+        }
+        te->pixel_va = e->pixel_va;
+        te->fmt = fmt;
+        te->w = e->w;
+        te->h = e->h;
+        te->pitch = e->pitch;
+        te->used = ++g.tex_tick;
+    }
+    {
+        size_t rgba_len = (size_t)e->w * e->h * 4;
+        if (rgba_len > te->rgba_len) {
+            uint8_t *n = (uint8_t *)realloc(te->rgba, rgba_len);
+            if (!n) goto white_fallback;
+            te->rgba = n;
+            te->rgba_len = rgba_len;
+        }
+        if (!mz_tex_fmt_surface(fmt, src, e->pitch, te->rgba, e->w, e->h))
+            goto white_fallback;
+        memcpy(te->src, src, srcn);
+        te->src_len = srcn;
+        te->used_frame = g.tex_frame;
+        te->key = tex_key_for(te->rgba, e->w, e->h, te);
         *w = e->w;
         *h = e->h;
-        *out_key = g.texsrc_key;
-        if (g.stats_on) ++g.tex_hit;
-        return g.texbuf;
+        *out_key = te->key;
+        if (g.stats_on) ++g.tex_conv;
+        return te->rgba;
     }
-
-    need = (size_t)e->w * e->h * 4;
-    if (need > g.texbuf_cap) {
-        uint8_t *n = (uint8_t *)realloc(g.texbuf, need);
-        if (!n) goto white_fallback;
-        g.texbuf = n;
-        g.texbuf_cap = need;
-    }
-    if (!mz_tex_fmt_surface(fmt, src, e->pitch, g.texbuf, e->w, e->h))
-        goto white_fallback;
-    *w = e->w;
-    *h = e->h;
-    *out_key = tex_key_for(g.texbuf, e->w, e->h);
-    if (g.stats_on) ++g.tex_conv;
-
-    /* Remember the source bytes (including row padding) for the fast path. */
-    g.tex_valid = 0;
-    if (e->pitch && srcn <= (size_t)64u * 1024u * 1024u) {
-        if (srcn > g.texsrc_cap) {
-            uint8_t *p = (uint8_t *)realloc(g.texsrc, srcn);
-            if (p) { g.texsrc = p; g.texsrc_cap = srcn; }
-        }
-        if (g.texsrc && srcn <= g.texsrc_cap) {
-            memcpy(g.texsrc, src, srcn);
-            g.texsrc_len = srcn;
-            g.texsrc_pixel_va = e->pixel_va;
-            g.texsrc_fmt = fmt;
-            g.texsrc_w = e->w; g.texsrc_h = e->h;
-            g.texsrc_pitch = e->pitch;
-            g.texsrc_key = *out_key;
-            g.tex_valid = 1;
-        }
-    }
-    return g.texbuf;
 
 white_fallback:
-    g.tex_valid = 0;
     *w = *h = 1;
     return white;
-}
-
-/* Content key for the texture upload dedup (r22).  mz_vk skips the staging
- * copy + GPU upload when it sees the same key and size as its last upload.
- * We compare against the previous converted RGBA8 bytes with memcmp (fast,
- * and catches in-place texture updates); an unchanged texture reuses the same
- * key, any change (or size change) allocates a fresh non-zero key. */
-static uint64_t tex_key_for(const uint8_t *tex, uint32_t w, uint32_t h) {
-    size_t n = (size_t)w * h * 4;
-    if (g.lastex && g.lastex_w == w && g.lastex_h == h &&
-        memcmp(g.lastex, tex, n) == 0)
-        return g.lastex_key;
-    if (n > g.lastex_cap) {
-        uint8_t *p = (uint8_t *)realloc(g.lastex, n);
-        if (!p) return 0;   /* no room to remember it: upload every time */
-        g.lastex = p;
-        g.lastex_cap = n;
-    }
-    memcpy(g.lastex, tex, n);
-    g.lastex_w = w;
-    g.lastex_h = h;
-    if (++g.texkey_next == 0) ++g.texkey_next;   /* 0 means "always upload" */
-    g.lastex_key = g.texkey_next;
-    return g.lastex_key;
 }
 
 /* Pack one triangle exactly as mz_sg_fvf_layout() describes it: the Vulkan
@@ -717,6 +745,7 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
     w = cmd->vp_w ? cmd->vp_w : 640;
     h = cmd->vp_h ? cmd->vp_h : 480;
 
+    uint64_t t0 = g.stats_on ? mz_perf_now() : 0;
     if (build_shaders(cmd, w, h, &L, &P, &key, &why) != 0) {
         ++g.gen_failures;
         if (g.gen_failures <= 4)
@@ -756,6 +785,7 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
         uint32_t fbw, fbh, pitch;
         int rc;
 
+        if (g.stats_on) g.t_sh += mz_perf_now() - t0;
         if (!ent) {
             ++g.cache_miss;
             mz_render_cpu_draw(cmd);
@@ -783,13 +813,19 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
             }
             g.frame_active = 1;
         }
-        stride = pack_vertices(cmd, &L, verts);
-        if (stride == 0 || stride > sizeof verts) {
-            mz_render_cpu_draw(cmd);
-            return;
+        {
+            uint64_t tp = g.stats_on ? mz_perf_now() : 0;
+            stride = pack_vertices(cmd, &L, verts);
+            if (stride == 0 || stride > sizeof verts) {
+                mz_render_cpu_draw(cmd);
+                return;
+            }
+            tex = texture_rgba(cmd, &tw, &th, &tkey);
+            if (g.stats_on) g.t_tex += mz_perf_now() - tp;
+            tp = g.stats_on ? mz_perf_now() : 0;
+            fill_constants(cmd, &P, &L, g.frame_w, g.frame_h, vsc, vsp, psc, psp);
+            if (g.stats_on) g.t_pack += mz_perf_now() - tp;
         }
-        tex = texture_rgba(cmd, &tw, &th, &tkey);
-        fill_constants(cmd, &P, &L, g.frame_w, g.frame_h, vsc, vsp, psc, psp);
         memset(&pipe, 0, sizeof pipe);
         if (cmd->st.alphablend) {
             pipe.blend_enable = 1;
@@ -800,6 +836,7 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
         d.width = g.frame_w; d.height = g.frame_h;
         d.vs_spv = ent->vs; d.vs_spv_len = ent->vs_len;
         d.ps_spv = ent->ps; d.ps_spv_len = ent->ps_len;
+        d.vs_key = ent->vs_key; d.ps_key = ent->ps_key;
         d.vs_const = vsc; d.vs_param = vsp;
         d.ps_const = psc; d.ps_param = psp;
         d.tex_rgba = tex; d.tex_w = tw; d.tex_h = th;
@@ -814,10 +851,14 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
         d.sampler_addr_v = cmd->st.texaddrv[0] == 3 ? 2
                          : cmd->st.texaddrv[0] == 2 || cmd->st.texaddrv[0] == 4 ? 0 : 1;
         {
+            uint64_t tp = g.stats_on ? mz_perf_now() : 0;
+            rc = mz_vk_frame_draw(&d, err, sizeof err);
+            if (g.stats_on) { g.t_draw += mz_perf_now() - tp; ++g.t_draws; }
         }
-        rc = mz_vk_frame_draw(&d, err, sizeof err);
         if (rc != 0) {
             ++g.cpu_fallback;
+            if (g.stats_on && g.cpu_fallback <= 6)
+                fprintf(stderr, "[vk] frame_draw failed: %s\n", err);
             mz_render_cpu_draw(cmd);
             return;
         }
@@ -831,6 +872,7 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
 
 static void vk_frame(void *ctx, uint32_t frame_no) {
     (void)ctx;
+    ++g.tex_frame;             /* textures used before this point are evictable */
 #ifdef MZ_WITH_VK
     if (g.mode == MODE_GPU && g.frame_active)
         try_present(g.frame_w, g.frame_h);
@@ -882,6 +924,14 @@ static void vk_frame(void *ctx, uint32_t frame_no) {
                 (unsigned long long)g.presents, st.tex_uploads,
                 (unsigned long long)g.tex_hit, (unsigned long long)g.tex_conv,
                 (unsigned long long)g.sg_hit, (unsigned long long)g.sg_gen);
+        if (g.t_draws) {
+            double d = (double)g.t_draws;
+            fprintf(stderr, "[vk] per draw us: sh=%.1f tex=%.1f pack=%.1f vkdraw=%.1f (n=%llu)\n",
+                    (double)g.t_sh / d / 1000.0, (double)g.t_tex / d / 1000.0,
+                    (double)g.t_pack / d / 1000.0, (double)g.t_draw / d / 1000.0,
+                    (unsigned long long)g.t_draws);
+        }
+        g.t_sh = g.t_tex = g.t_pack = g.t_draw = g.t_draws = 0;
 #else
         fprintf(stderr, "[vk] frame=%u gpu=%llu cpu=%llu miss=%llu shaders=%u present=%llu\n",
                 frame_no, (unsigned long long)g.gpu_draws,

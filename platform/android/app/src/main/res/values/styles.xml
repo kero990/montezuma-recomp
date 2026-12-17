@@ -2,6 +2,10 @@
 <resources>
     <!-- Base application theme. -->
     <style name="AppTheme" parent="android:Theme.NoTitleBar.Fullscreen">
-        <!-- Customize your theme here. -->
+        <!-- Draw behind the display cutout (notch) in landscape; ignored on
+             API levels before 27. SDL_SetWindowFullscreen then hides the
+             status and navigation bars with immersive-sticky flags. -->
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowFullscreen">true</item>
     </style>
 </resources>

@@ -81,6 +81,12 @@ fetch "freetype/freetype/archive/refs/tags/${FREETYPE_TAG}.tar.gz" \
 [ -d "$SRC/SDL2_ttf-${SDL2_TTF_VER}" ] || tar -xzf "$SRC/SDL2_ttf-${SDL2_TTF_VER}.tar.gz" -C "$SRC"
 [ -d "$SRC/freetype-${FREETYPE_TAG}" ] || tar -xzf "$SRC/freetype-${FREETYPE_TAG}.tar.gz" -C "$SRC"
 
+# iOS 26 (SDK 26) requires the UIScene lifecycle (Apple TN3187); SDL2 2.30.11
+# only has the legacy UIApplicationDelegate lifecycle.  Add SDLUIKitSceneDelegate
+# + scene-attached windows to the SDL2 source before building it.
+echo "== patching SDL2 ${SDL2_VER}: iOS 13+ UIScene lifecycle"
+python3 "$ROOT/tools/patch_sdl2_ios.py" "$SRC/SDL2-${SDL2_VER}"
+
 if [ "$FORCE" = 1 ]; then rm -rf "$DEPS/build" "$PREFIX"; mkdir -p "$PREFIX"; fi
 
 common=(-G "Unix Makefiles"
@@ -105,7 +111,8 @@ if [ "$FORCE" = 1 ] || [ ! -f "$PREFIX/lib/libfreetype.a" ]; then
     cmake --install "$DEPS/build/ft"
 fi
 
-if [ "$FORCE" = 1 ] || [ ! -f "$PREFIX/lib/libSDL2.a" ]; then
+SDL2_STAMP="$PREFIX/lib/.mz_sdl2_uiscene"
+if [ "$FORCE" = 1 ] || [ ! -f "$PREFIX/lib/libSDL2.a" ] || [ ! -f "$SDL2_STAMP" ]; then
     echo "== SDL2 ${SDL2_VER} (iOS)"
     rm -rf "$DEPS/build/sdl2"
     cmake -S "$SRC/SDL2-${SDL2_VER}" -B "$DEPS/build/sdl2" "${common[@]}" \
@@ -114,6 +121,7 @@ if [ "$FORCE" = 1 ] || [ ! -f "$PREFIX/lib/libSDL2.a" ]; then
         -DSDL2_DISABLE_SDL2MAIN=OFF
     cmake --build "$DEPS/build/sdl2" -j"$JOBS"
     cmake --install "$DEPS/build/sdl2"
+    touch "$SDL2_STAMP"
 fi
 
 if [ "$FORCE" = 1 ] || [ ! -f "$PREFIX/lib/libSDL2_ttf.a" ]; then

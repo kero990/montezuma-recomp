@@ -100,6 +100,7 @@ extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance
     X(vkDestroyPipeline) \
     X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) \
+    X(vkResetDescriptorPool) \
     X(vkAllocateDescriptorSets) \
     X(vkUpdateDescriptorSets) \
     X(vkCmdBeginRenderPass) \
@@ -173,6 +174,12 @@ static int mz_vk_lib_open(void) {
 #define MZ_VK_MAX_PIPES    64
 #define MZ_VK_MAX_TARGETS   4
 #define MZ_VK_MAX_SAMPLERS 16
+#define MZ_VK_MAX_TEX      64   /* cached textures (content-keyed) */
+#define MZ_VK_MAX_FRAME_SETS 1024 /* descriptor sets cached per pool */
+#define MZ_VK_MAX_DS_CACHE 512  /* (sampler, view) -> descriptor set */
+#define MZ_VK_UBO_STRIDE   1536 /* per-draw uniform block (0/256/1024/1280) */
+#define MZ_VK_MAX_FRAME_DRAWS 4096 /* UBO arena reserved per frame */
+#define MZ_VK_MAX_RETIRED  32   /* buffers kept alive while a frame is in flight */
 
 typedef struct {
     uint64_t key;
@@ -207,6 +214,40 @@ typedef struct {
     VkSampler s;
 } mz_vk_sampler_ent_t;
 
+/* One cached texture.  Textures are content-keyed (the adapter hands us a key
+ * that changes whenever the pixels change), so an entry stays valid across
+ * frames and only a key miss records a staging upload. */
+typedef struct {
+    uint64_t key;
+    uint32_t w, h;
+    VkImage img;
+    VkDeviceMemory mem;
+    VkImageView view;
+    uint64_t used;              /* LRU tick */
+    uint64_t used_frame;        /* frame serial that last referenced it */
+    int upload;                 /* current frame: needs a stage upload */
+    int upload_recorded;        /* current frame: the copy is in the CB */
+    VkDeviceSize stage_off;
+} mz_vk_tex_t;
+
+/* A buffer replaced while a command buffer that references the old one is
+ * still being recorded.  Freed once that submission has completed. */
+typedef struct {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    uint8_t *map;
+} mz_vk_retired_t;
+
+/* A descriptor set only depends on (sampler, texture view) once the uniform
+ * buffer bindings are dynamic, so one set is kept per pair and reused for
+ * every draw that samples that texture with that sampler. */
+typedef struct {
+    VkSampler s;
+    VkImageView v;
+    VkBuffer ubo;               /* UBO the descriptor set points at */
+    VkDescriptorSet ds;
+} mz_vk_ds_cache_t;
+
 /* ------------------------------------------------------------------ */
 /* Context                                                             */
 /* ------------------------------------------------------------------ */
@@ -232,24 +273,27 @@ typedef struct {
     VkRenderPass rp_load;       /* LOAD load op: batched frame draws */
     VkDescriptorSetLayout dsl;
     VkPipelineLayout pl;
-    VkDescriptorPool dp;
-    VkDescriptorSet ds;
+    VkDescriptorPool dp;        /* one set per (sampler, view), kept across frames */
+    mz_vk_ds_cache_t ds_cache[MZ_VK_MAX_DS_CACHE];
+    uint32_t ds_cache_count;
+    int ds_dirty;               /* cached sets must be rebuilt (texture evicted) */
+    VkBuffer ds_ubo_buf;        /* UBO handle the cached sets point at */
     VkSampler sampler;
+    int rp_open;                /* a render pass is currently recording */
+    VkPipeline last_pipe;       /* currently bound graphics pipeline */
 
     /* growable, permanently mapped host-visible buffers */
     mz_vk_dynbuf_t ubo;
     mz_vk_dynbuf_t vbo;
     mz_vk_dynbuf_t stage;
     mz_vk_dynbuf_t rbuf;
+    VkDeviceSize ubo_used, vbo_used, stage_used;
+    mz_vk_retired_t retired[MZ_VK_MAX_RETIRED];
+    uint32_t retired_count;
 
-    /* last texture size; the image is reused, its contents re-uploaded */
-    VkImage tex_img;
-    VkDeviceMemory tex_mem;
-    VkImageView tex_view;
-    uint32_t tex_w, tex_h;
-    uint64_t tex_key;          /* identity of the last uploaded texture */
-    uint32_t tex_key_w, tex_key_h;
-    int tex_skip_upload;       /* set by draw_prepare, consumed by draw_record */
+    /* texture cache: one image per distinct content key */
+    mz_vk_tex_t tex[MZ_VK_MAX_TEX];
+    uint32_t tex_count;
 
     mz_vk_shader_ent_t shaders[MZ_VK_MAX_SHADERS];
     uint32_t shader_rr;
@@ -263,8 +307,12 @@ typedef struct {
 
     /* current batched frame (frame_begin .. frame_end) */
     int frame_active;
+    int frame_cb_open;          /* command buffer begun, not yet submitted */
+    int cb_recording;           /* a command buffer is recording (buffers retire) */
     mz_vk_target_t *frame_tgt;
     uint32_t frame_w, frame_h;
+    uint64_t frame_id;          /* serial; guards texture eviction */
+    uint32_t frame_sets;        /* descriptor sets allocated this frame */
 
     /* optional window presentation (VK_KHR_surface + VK_KHR_swapchain).
      * When `sc` is non-NULL the finished frame is blitted into the acquired
@@ -341,6 +389,35 @@ static void dynbuf_destroy(mz_vk_ctx_t *c, mz_vk_dynbuf_t *b) {
     memset(b, 0, sizeof *b);
 }
 
+/* Free buffers that were replaced while a command buffer still referenced
+ * them.  Only safe once that submission has completed (the queue is idle). */
+static void retired_free_all(mz_vk_ctx_t *c) {
+    mz_vk_api_t *a = &c->a;
+    uint32_t i;
+    for (i = 0; i < c->retired_count; ++i) {
+        mz_vk_retired_t *r = &c->retired[i];
+        if (r->map) a->vkUnmapMemory(c->dev, r->mem);
+        if (r->buf) a->vkDestroyBuffer(c->dev, r->buf, NULL);
+        if (r->mem) a->vkFreeMemory(c->dev, r->mem, NULL);
+    }
+    c->retired_count = 0;
+}
+
+/* Detach the old backing store of *b.  While a command buffer is being
+ * recorded its already-recorded commands name the old VkBuffer, so the
+ * buffer/memory must stay alive until that submission has finished. */
+static int dynbuf_retire(mz_vk_ctx_t *c, mz_vk_dynbuf_t *b) {
+    if (!b->buf) return 0;
+    if (!c->cb_recording) { dynbuf_destroy(c, b); return 0; }
+    if (c->retired_count >= MZ_VK_MAX_RETIRED) return -1;
+    c->retired[c->retired_count].buf = b->buf;
+    c->retired[c->retired_count].mem = b->mem;
+    c->retired[c->retired_count].map = b->map;
+    ++c->retired_count;
+    memset(b, 0, sizeof *b);
+    return 0;
+}
+
 /* Grow (never shrink) a host-visible, permanently mapped buffer.  Returns 0
  * when *b can hold `need` bytes and b->map points at the mapping. */
 static int dynbuf_ensure(mz_vk_ctx_t *c, mz_vk_dynbuf_t *b, VkDeviceSize need,
@@ -355,8 +432,14 @@ static int dynbuf_ensure(mz_vk_ctx_t *c, mz_vk_dynbuf_t *b, VkDeviceSize need,
 
     if (b->buf && b->cap >= need) return 0;
     if (need < 256) need = 256;
-    size = need + need / 4;             /* 25% headroom against churn */
-    dynbuf_destroy(c, b);
+    /* While a command buffer is recording, a grow retires the old buffer
+     * instead of destroying it; grow geometrically so that does not happen
+     * repeatedly within one frame. */
+    size = c->cb_recording ? need * 2 : need + need / 4;
+    if (dynbuf_retire(c, b) != 0) {
+        snprintf(err, errlen, "too many buffer replacements in one frame");
+        return -1;
+    }
 
     memset(&bi, 0, sizeof bi);
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -668,7 +751,7 @@ static int ctx_init(mz_vk_ctx_t *c, char *err, size_t errlen) {
             b[i].binding = i;
             b[i].descriptorCount = 1;
             if (i < 4) {
-                b[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                b[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
                 b[i].stageFlags = i < 2 ? VK_SHADER_STAGE_VERTEX_BIT
                                         : VK_SHADER_STAGE_FRAGMENT_BIT;
             } else {
@@ -709,34 +792,28 @@ static int ctx_init(mz_vk_ctx_t *c, char *err, size_t errlen) {
             VKFAIL("vkCreateSampler failed");
     }
 
-    /* ---- descriptor pool + the one persistent set ---- */
+    /* ---- descriptor pool: one set per draw, reset every frame ---- */
     {
         VkDescriptorPoolSize sizes[2];
         VkDescriptorPoolCreateInfo dpi;
-        VkDescriptorSetAllocateInfo ai;
-        sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        sizes[0].descriptorCount = 4;
+        sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        sizes[0].descriptorCount = 4 * MZ_VK_MAX_FRAME_SETS;
         sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        sizes[1].descriptorCount = 1;
+        sizes[1].descriptorCount = MZ_VK_MAX_FRAME_SETS;
         memset(&dpi, 0, sizeof dpi);
         dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dpi.maxSets = 1;
+        dpi.maxSets = MZ_VK_MAX_FRAME_SETS;
         dpi.poolSizeCount = 2;
         dpi.pPoolSizes = sizes;
         if (c->a.vkCreateDescriptorPool(c->dev, &dpi, NULL, &c->dp) != VK_SUCCESS)
             VKFAIL("vkCreateDescriptorPool failed");
-        memset(&ai, 0, sizeof ai);
-        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        ai.descriptorPool = c->dp;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &c->dsl;
-        if (c->a.vkAllocateDescriptorSets(c->dev, &ai, &c->ds) != VK_SUCCESS)
-            VKFAIL("vkAllocateDescriptorSets failed");
+        if (!c->a.vkResetDescriptorPool)
+            VKFAIL("vkResetDescriptorPool missing from loader");
     }
 
-    /* ---- uniform buffer: four blocks at 0 / 256 / 1024 / 1280 ---- */
-    if (dynbuf_ensure(c, &c->ubo, 1536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                      err, errlen) != 0)
+    /* ---- uniform buffer: four blocks per draw at 0 / 256 / 1024 / 1280 ---- */
+    if (dynbuf_ensure(c, &c->ubo, (VkDeviceSize)MZ_VK_UBO_STRIDE * 64,
+                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, err, errlen) != 0)
         return -1;
 
     snprintf(g_last_dev, sizeof g_last_dev, "%s", c->devname);
@@ -766,13 +843,17 @@ static void ctx_destroy(mz_vk_ctx_t *c) {
         if (c->targets[i].img) a->vkDestroyImage(c->dev, c->targets[i].img, NULL);
         if (c->targets[i].mem) a->vkFreeMemory(c->dev, c->targets[i].mem, NULL);
     }
+    retired_free_all(c);
+    for (i = 0; i < MZ_VK_MAX_TEX; ++i) {
+        mz_vk_tex_t *t = &c->tex[i];
+        if (t->view) a->vkDestroyImageView(c->dev, t->view, NULL);
+        if (t->img) a->vkDestroyImage(c->dev, t->img, NULL);
+        if (t->mem) a->vkFreeMemory(c->dev, t->mem, NULL);
+    }
     dynbuf_destroy(c, &c->rbuf);
     dynbuf_destroy(c, &c->stage);
     dynbuf_destroy(c, &c->vbo);
     dynbuf_destroy(c, &c->ubo);
-    if (c->tex_view) a->vkDestroyImageView(c->dev, c->tex_view, NULL);
-    if (c->tex_img) a->vkDestroyImage(c->dev, c->tex_img, NULL);
-    if (c->tex_mem) a->vkFreeMemory(c->dev, c->tex_mem, NULL);
     if (c->sampler) a->vkDestroySampler(c->dev, c->sampler, NULL);
     if (c->dp) a->vkDestroyDescriptorPool(c->dev, c->dp, NULL);
     if (c->pl) a->vkDestroyPipelineLayout(c->dev, c->pl, NULL);
@@ -1165,8 +1246,16 @@ static VkPipeline pipe_get(mz_vk_ctx_t *c, const mz_vk_draw_t *d, uint64_t key,
     }
 }
 
-/* Create the texture image for (w,h) if the cached one has a different size. */
-static int tex_ensure(mz_vk_ctx_t *c, uint32_t w, uint32_t h, const char **err) {
+static void tex_entry_destroy(mz_vk_ctx_t *c, mz_vk_tex_t *t) {
+    mz_vk_api_t *a = &c->a;
+    if (t->view) a->vkDestroyImageView(c->dev, t->view, NULL);
+    if (t->img) a->vkDestroyImage(c->dev, t->img, NULL);
+    if (t->mem) a->vkFreeMemory(c->dev, t->mem, NULL);
+    memset(t, 0, sizeof *t);
+}
+
+static int tex_create_image(mz_vk_ctx_t *c, mz_vk_tex_t *t, uint32_t w, uint32_t h,
+                            const char **err) {
     mz_vk_api_t *a = &c->a;
     VkImageCreateInfo ii;
     VkMemoryRequirements mr;
@@ -1174,12 +1263,7 @@ static int tex_ensure(mz_vk_ctx_t *c, uint32_t w, uint32_t h, const char **err) 
     VkImageViewCreateInfo iv;
     uint32_t mt;
 
-    if (c->tex_img && c->tex_w == w && c->tex_h == h) return 0;
-
-    if (c->tex_view) { a->vkDestroyImageView(c->dev, c->tex_view, NULL); c->tex_view = VK_NULL_HANDLE; }
-    if (c->tex_img) { a->vkDestroyImage(c->dev, c->tex_img, NULL); c->tex_img = VK_NULL_HANDLE; }
-    if (c->tex_mem) { a->vkFreeMemory(c->dev, c->tex_mem, NULL); c->tex_mem = VK_NULL_HANDLE; }
-
+    memset(t, 0, sizeof *t);
     memset(&ii, 0, sizeof ii);
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ii.imageType = VK_IMAGE_TYPE_2D;
@@ -1194,41 +1278,96 @@ static int tex_ensure(mz_vk_ctx_t *c, uint32_t w, uint32_t h, const char **err) 
     ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (a->vkCreateImage(c->dev, &ii, NULL, &c->tex_img) != VK_SUCCESS) {
+    if (a->vkCreateImage(c->dev, &ii, NULL, &t->img) != VK_SUCCESS) {
         *err = "vkCreateImage (texture) failed";
-        c->tex_img = VK_NULL_HANDLE;
+        t->img = VK_NULL_HANDLE;
         return -1;
     }
-    a->vkGetImageMemoryRequirements(c->dev, c->tex_img, &mr);
+    a->vkGetImageMemoryRequirements(c->dev, t->img, &mr);
     mt = pick_mem(&c->mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mt == UINT32_MAX) { *err = "no DEVICE_LOCAL memory for texture"; return -1; }
+    if (mt == UINT32_MAX) { *err = "no DEVICE_LOCAL memory for texture"; goto fail; }
     memset(&ai, 0, sizeof ai);
     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize = mr.size;
     ai.memoryTypeIndex = mt;
-    if (a->vkAllocateMemory(c->dev, &ai, NULL, &c->tex_mem) != VK_SUCCESS) {
+    if (a->vkAllocateMemory(c->dev, &ai, NULL, &t->mem) != VK_SUCCESS) {
         *err = "vkAllocateMemory (texture) failed";
-        return -1;
+        goto fail;
     }
-    if (a->vkBindImageMemory(c->dev, c->tex_img, c->tex_mem, 0) != VK_SUCCESS) {
+    if (a->vkBindImageMemory(c->dev, t->img, t->mem, 0) != VK_SUCCESS) {
         *err = "vkBindImageMemory (texture) failed";
-        return -1;
+        goto fail;
     }
     memset(&iv, 0, sizeof iv);
     iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    iv.image = c->tex_img;
+    iv.image = t->img;
     iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
     iv.format = VK_FORMAT_R8G8B8A8_UNORM;
     iv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     iv.subresourceRange.levelCount = 1;
     iv.subresourceRange.layerCount = 1;
-    if (a->vkCreateImageView(c->dev, &iv, NULL, &c->tex_view) != VK_SUCCESS) {
+    if (a->vkCreateImageView(c->dev, &iv, NULL, &t->view) != VK_SUCCESS) {
         *err = "vkCreateImageView (texture) failed";
-        return -1;
+        goto fail;
     }
-    c->tex_w = w;
-    c->tex_h = h;
+    t->w = w;
+    t->h = h;
     return 0;
+fail:
+    tex_entry_destroy(c, t);
+    return -1;
+}
+
+/* Look up (or create) the cached texture image for (key,w,h).  key == 0
+ * means "content unknown, upload every time" and never matches an existing
+ * entry, so two such draws in one frame cannot alias the same image. */
+static mz_vk_tex_t *tex_get(mz_vk_ctx_t *c, uint64_t key, uint32_t w, uint32_t h,
+                            const char **err) {
+    uint32_t i;
+    int slot = -1, victim = -1;
+    uint64_t oldest = 0;
+    mz_vk_tex_t *t;
+
+    if (key != 0) {
+        for (i = 0; i < c->tex_count; ++i) {
+            t = &c->tex[i];
+            if (t->img && t->key == key && t->w == w && t->h == h) {
+                if (t->used_frame != c->frame_id) {
+                    t->upload = 0;
+                    t->upload_recorded = 0;
+                }
+                t->used = ++c->tick;
+                t->used_frame = c->frame_id;
+                return t;
+            }
+        }
+    }
+    for (i = 0; i < c->tex_count; ++i)
+        if (!c->tex[i].img) { slot = (int)i; break; }
+    if (slot < 0 && c->tex_count < MZ_VK_MAX_TEX) slot = (int)c->tex_count++;
+    if (slot < 0) {
+        /* evict the least recently used entry not referenced by the frame
+         * currently being recorded (the GPU is idle between frames) */
+        for (i = 0; i < c->tex_count; ++i) {
+            t = &c->tex[i];
+            if (t->used_frame == c->frame_id) continue;
+            if (victim < 0 || t->used < oldest) { victim = (int)i; oldest = t->used; }
+        }
+        if (victim < 0) {
+            *err = "texture cache exhausted in one frame";
+            return NULL;
+        }
+        tex_entry_destroy(c, &c->tex[victim]);
+        c->ds_dirty = 1;        /* cached sets may reference the dead view */
+        slot = victim;
+    }
+    t = &c->tex[slot];
+    if (tex_create_image(c, t, w, h, err) != 0) return NULL;
+    t->key = key;
+    t->upload = 1;
+    t->used = ++c->tick;
+    t->used_frame = c->frame_id;
+    return t;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1281,36 +1420,60 @@ static int ctx_ensure(char *err, size_t errlen) {
     return mz_vk_init(err, errlen);
 }
 
-/* Resolve the cached pipeline, upload constants/vertices/texture into the
- * persistent mapped buffers and rewrite the one descriptor set.  Everything
- * here is safe to call repeatedly: the fence is signalled at each submission. */
+/* Everything a recorded draw needs to reference. */
+typedef struct {
+    VkPipeline pipe;
+    VkDescriptorSet ds;
+    uint32_t dyn[4];            /* dynamic UBO offsets for bindings 0..3 */
+    VkDeviceSize vbo_off;
+    VkDeviceSize stage_off;
+    uint32_t tw, th;
+    mz_vk_tex_t *tex;
+    int tex_upload;
+} mz_vk_prep_t;
+
+static VkDeviceSize align_up(VkDeviceSize v, VkDeviceSize a) {
+    return (v + a - 1) & ~(a - 1);
+}
+
+/* Resolve the cached pipeline, append this draw's constants/vertices (and, on
+ * a texture cache miss, its pixels) to the frame arenas, allocate a descriptor
+ * set from the per-frame pool and point it at those regions.  Nothing here
+ * submits work: the recorded commands are executed by the single submission
+ * at frame_end / frame_present. */
 static int draw_prepare(mz_vk_ctx_t *c, const mz_vk_draw_t *d,
-                        uint32_t w, uint32_t h, VkPipeline *pipe_out,
-                        uint32_t *tw_out, uint32_t *th_out,
+                        uint32_t w, uint32_t h, mz_vk_prep_t *out,
                         char *err, size_t errlen) {
     const char *why = "?";
     mz_vk_pipe_t opaque;
     const mz_vk_pipe_t *ps;
     const uint8_t *tex;
     uint32_t tw, th, i;
-    uint64_t pkey;
-    VkDeviceSize vsize, tsize;
+    uint64_t pkey, tkey;
+    VkDeviceSize vsize, tsize, uoff, voff, soff = 0;
     VkSampler sampler;
+    mz_vk_tex_t *te;
+    VkDescriptorSet ds;
+    static const VkDeviceSize off[4] = { 0, 256, 1024, 1280 };
+    static const VkDeviceSize sz[4] = { MZ_VK_VSC_SIZE, MZ_VK_VSP_SIZE,
+                                       MZ_VK_PSC_SIZE, MZ_VK_PSP_SIZE };
 
+    memset(out, 0, sizeof *out);
     memset(&opaque, 0, sizeof opaque);
     ps = d->pipe ? d->pipe : &opaque;
 
-    pkey = mz_sg_code_key(d->vs_spv, (uint32_t)d->vs_spv_len);
-    pkey = key_mix(pkey, mz_sg_code_key(d->ps_spv, (uint32_t)d->ps_spv_len));
+    pkey = d->vs_key ? d->vs_key : mz_sg_code_key(d->vs_spv, (uint32_t)d->vs_spv_len);
+    pkey = key_mix(pkey, d->ps_key ? d->ps_key : mz_sg_code_key(d->ps_spv, (uint32_t)d->ps_spv_len));
     pkey = key_mix(pkey, layout_sig(d->layout));
     pkey = key_mix(pkey, d->vert_stride);
     pkey = key_mix(pkey, ps->blend_enable);
     pkey = key_mix(pkey, ps->src_blend);
     pkey = key_mix(pkey, ps->dst_blend);
-    *pipe_out = pipe_get(c, d, pkey, &why);
-    if (!*pipe_out) { snprintf(err, errlen, "%s", why); return -1; }
+    out->pipe = pipe_get(c, d, pkey, &why);
+    if (!out->pipe) { snprintf(err, errlen, "%s", why); return -1; }
 
     tex = d->tex_rgba;
+    tkey = d->tex_key;
     tw = d->tex_rgba ? d->tex_w : 1;
     th = d->tex_rgba ? d->tex_h : 1;
     if (d->tex_rgba && (!tw || !th)) {
@@ -1321,93 +1484,164 @@ static int draw_prepare(mz_vk_ctx_t *c, const mz_vk_draw_t *d,
         static const uint8_t white[4] = { 255, 255, 255, 255 };
         tex = white;
         tw = th = 1;
+        tkey = 0;
     }
-    if (tex_ensure(c, tw, th, &why) != 0) { snprintf(err, errlen, "%s", why); return -1; }
     sampler = sampler_get(c, d, &why);
     if (!sampler) { snprintf(err, errlen, "%s", why); return -1; }
 
-    /* Same content key and size as the last upload: the image already holds
-     * these pixels in SHADER_READ_ONLY layout, so skip the staging copy and
-     * the GPU upload entirely (r22 texture content dedup). */
-    c->tex_skip_upload = (d->tex_key != 0 && d->tex_key == c->tex_key &&
-                          tw == c->tex_key_w && th == c->tex_key_h);
-    if (!c->tex_skip_upload) {
-        c->tex_key = d->tex_key;
-        c->tex_key_w = tw;
-        c->tex_key_h = th;
+    te = tex_get(c, tkey, tw, th, &why);
+    if (!te) { snprintf(err, errlen, "%s", why); return -1; }
+
+    /* ---- uniform block for this draw ---- */
+    uoff = align_up(c->ubo_used, 256);
+    {
+        VkBuffer old_ubo = c->ubo.buf;
+        if (dynbuf_ensure(c, &c->ubo, uoff + MZ_VK_UBO_STRIDE,
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, err, errlen) != 0)
+            return -1;
+        if (c->ubo.buf != old_ubo) c->ds_dirty = 1;
     }
+    c->ubo_used = uoff + MZ_VK_UBO_STRIDE;
+    memcpy(c->ubo.map + uoff + 0, d->vs_const, MZ_VK_VSC_SIZE);
+    memcpy(c->ubo.map + uoff + 256, d->vs_param, MZ_VK_VSP_SIZE);
+    memcpy(c->ubo.map + uoff + 1024, d->ps_const, MZ_VK_PSC_SIZE);
+    memcpy(c->ubo.map + uoff + 1280, d->ps_param, MZ_VK_PSP_SIZE);
 
+    /* ---- vertices appended to the frame vertex buffer ---- */
     vsize = (VkDeviceSize)d->vert_count * d->vert_stride;
-    tsize = (VkDeviceSize)tw * th * 4;
-    if (dynbuf_ensure(c, &c->vbo, vsize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, err, errlen) != 0)
+    voff = align_up(c->vbo_used, 16);
+    if (dynbuf_ensure(c, &c->vbo, voff + vsize,
+                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, err, errlen) != 0)
         return -1;
-    if (dynbuf_ensure(c, &c->stage, tsize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, err, errlen) != 0)
-        return -1;
+    c->vbo_used = voff + vsize;
+    memcpy(c->vbo.map + voff, d->verts, (size_t)vsize);
 
-    memcpy(c->ubo.map + 0, d->vs_const, MZ_VK_VSC_SIZE);
-    memcpy(c->ubo.map + 256, d->vs_param, MZ_VK_VSP_SIZE);
-    memcpy(c->ubo.map + 1024, d->ps_const, MZ_VK_PSC_SIZE);
-    memcpy(c->ubo.map + 1280, d->ps_param, MZ_VK_PSP_SIZE);
-    memcpy(c->vbo.map, d->verts, (size_t)vsize);
-    if (!c->tex_skip_upload) {
-        memcpy(c->stage.map, tex, (size_t)tsize);
+    /* ---- texture pixels, only when the cached image is stale ---- */
+    tsize = (VkDeviceSize)tw * th * 4;
+    if (te->upload && !te->upload_recorded) {
+        soff = align_up(c->stage_used, 16);
+        if (dynbuf_ensure(c, &c->stage, soff + tsize,
+                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT, err, errlen) != 0)
+            return -1;
+        c->stage_used = soff + tsize;
+        memcpy(c->stage.map + soff, tex, (size_t)tsize);
+        te->stage_off = soff;
+        te->upload_recorded = 1;
+        out->tex_upload = 1;
         ++g_st.tex_uploads;
     }
-    (void)w; (void)h;
+    out->stage_off = te->stage_off;
+    out->tex = te;
+    out->tw = tw;
+    out->th = th;
+    out->vbo_off = voff;
 
-    {
+    /* ---- descriptor set: one per (sampler, texture view, UBO), cached ---- */
+    ds = VK_NULL_HANDLE;
+    for (i = 0; i < c->ds_cache_count; ++i) {
+        if (c->ds_cache[i].s == sampler && c->ds_cache[i].v == te->view &&
+            c->ds_cache[i].ubo == c->ubo.buf) {
+            ds = c->ds_cache[i].ds;
+            break;
+        }
+    }
+    if (!ds) {
         VkDescriptorBufferInfo bi[4];
         VkDescriptorImageInfo ii;
         VkWriteDescriptorSet wr[5];
-        static const VkDeviceSize off[4] = { 0, 256, 1024, 1280 };
-        static const VkDeviceSize sz[4] = { MZ_VK_VSC_SIZE, MZ_VK_VSP_SIZE,
-                                           MZ_VK_PSC_SIZE, MZ_VK_PSP_SIZE };
+        if (c->frame_sets >= MZ_VK_MAX_FRAME_SETS) {
+            snprintf(err, errlen, "descriptor pool exhausted");
+            return -1;
+        }
+        {
+            VkDescriptorSetAllocateInfo ai;
+            memset(&ai, 0, sizeof ai);
+            ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            ai.descriptorPool = c->dp;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &c->dsl;
+            if (c->a.vkAllocateDescriptorSets(c->dev, &ai, &ds) != VK_SUCCESS) {
+                snprintf(err, errlen, "vkAllocateDescriptorSets failed (pool exhausted)");
+                return -1;
+            }
+            ++c->frame_sets;
+        }
         memset(bi, 0, sizeof bi);
         for (i = 0; i < 4; ++i) {
             bi[i].buffer = c->ubo.buf;
-            bi[i].offset = off[i];
+            bi[i].offset = 0;           /* offset comes from the dynamic offset */
             bi[i].range = sz[i];
         }
         memset(&ii, 0, sizeof ii);
         ii.sampler = sampler;
-        ii.imageView = c->tex_view;
+        ii.imageView = te->view;
         ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         memset(wr, 0, sizeof wr);
         for (i = 0; i < 4; ++i) {
             wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            wr[i].dstSet = c->ds;
+            wr[i].dstSet = ds;
             wr[i].dstBinding = i;
             wr[i].descriptorCount = 1;
-            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
             wr[i].pBufferInfo = &bi[i];
         }
         wr[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        wr[4].dstSet = c->ds;
+        wr[4].dstSet = ds;
         wr[4].dstBinding = 4;
         wr[4].descriptorCount = 1;
         wr[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         wr[4].pImageInfo = &ii;
         c->a.vkUpdateDescriptorSets(c->dev, 5, wr, 0, NULL);
+        if (c->ds_cache_count >= MZ_VK_MAX_DS_CACHE) {
+            snprintf(err, errlen, "descriptor set cache full");
+            return -1;
+        }
+        c->ds_cache[c->ds_cache_count].s = sampler;
+        c->ds_cache[c->ds_cache_count].v = te->view;
+        c->ds_cache[c->ds_cache_count].ubo = c->ubo.buf;
+        c->ds_cache[c->ds_cache_count].ds = ds;
+        ++c->ds_cache_count;
     }
-    *tw_out = tw;
-    *th_out = th;
+    out->ds = ds;
+    out->dyn[0] = (uint32_t)(uoff + off[0]);
+    out->dyn[1] = (uint32_t)(uoff + off[1]);
+    out->dyn[2] = (uint32_t)(uoff + off[2]);
+    out->dyn[3] = (uint32_t)(uoff + off[3]);
+    (void)w; (void)h;
     return 0;
 }
 
-/* Record one command buffer.  `load` selects the LOAD render pass (a batched
- * frame draw) instead of the CLEAR one (a self-contained offscreen draw);
- * `copy_out` appends image -> readback buffer for the final readback. */
-static int draw_record(mz_vk_ctx_t *c, const mz_vk_draw_t *d, uint32_t w, uint32_t h,
-                       mz_vk_target_t *tgt, VkPipeline pipe, uint32_t tw, uint32_t th,
-                       int load, int copy_out, char *err, size_t errlen) {
-    mz_vk_api_t *a = &c->a;
-    VkCommandBufferBeginInfo cbi;
-    VkImageMemoryBarrier b;
-    VkBufferImageCopy reg;
+/* Begin a render pass on the frame target and set the dynamic state shared by
+ * every draw in it (viewport/scissor are identical for the whole frame).  The
+ * pass stays open across consecutive draws; draw_record closes it only when a
+ * texture upload needs transfer commands or the frame ends.  One pass per
+ * frame instead of one per triangle matters a lot on tile-based mobile GPUs,
+ * where every pass with LOAD/STORE flushes the whole framebuffer. */
+static void rp_begin(mz_vk_ctx_t *c, int load, mz_vk_target_t *tgt,
+                     uint32_t w, uint32_t h, uint32_t clear_rgba) {
+    VkClearValue cv;
+    VkRenderPassBeginInfo rbi;
     VkViewport vp;
     VkRect2D sc;
     float fw = (float)w, fh = (float)h;
     int neg = c->has_m1;
+
+    memset(&cv, 0, sizeof cv);
+    cv.color.float32[0] = ((clear_rgba >> 24) & 255) / 255.0f;
+    cv.color.float32[1] = ((clear_rgba >> 16) & 255) / 255.0f;
+    cv.color.float32[2] = ((clear_rgba >> 8) & 255) / 255.0f;
+    cv.color.float32[3] = (clear_rgba & 255) / 255.0f;
+    memset(&rbi, 0, sizeof rbi);
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = load ? c->rp_load : c->rp;
+    rbi.framebuffer = tgt->fb;
+    rbi.renderArea.offset.x = 0;
+    rbi.renderArea.offset.y = 0;
+    rbi.renderArea.extent.width = w;
+    rbi.renderArea.extent.height = h;
+    rbi.clearValueCount = load ? 0 : 1;
+    rbi.pClearValues = load ? NULL : &cv;
+    c->a.vkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
 
     vp.x = 0.0f;
     vp.y = neg ? fh : 0.0f;
@@ -1419,18 +1653,34 @@ static int draw_record(mz_vk_ctx_t *c, const mz_vk_draw_t *d, uint32_t w, uint32
     sc.offset.y = 0;
     sc.extent.width = w;
     sc.extent.height = h;
+    c->a.vkCmdSetViewport(c->cb, 0, 1, &vp);
+    c->a.vkCmdSetScissor(c->cb, 0, 1, &sc);
+    c->rp_open = 1;
+    c->last_pipe = VK_NULL_HANDLE;
+}
 
-    if (a->vkResetCommandBuffer(c->cb, 0) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkResetCommandBuffer failed");
-        return -1;
+static void rp_end(mz_vk_ctx_t *c) {
+    if (c->rp_open) {
+        c->a.vkCmdEndRenderPass(c->cb);
+        c->rp_open = 0;
+        c->last_pipe = VK_NULL_HANDLE;
     }
-    memset(&cbi, 0, sizeof cbi);
-    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (a->vkBeginCommandBuffer(c->cb, &cbi) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkBeginCommandBuffer failed");
-        return -1;
-    }
+}
+
+/* Record one draw into the command buffer that is already recording and,
+ * normally, into the render pass that is already open.  The texture upload
+ * (if the cache entry was stale) needs transfer commands, so it closes the
+ * pass, copies, and reopens it with LOAD.  `load` selects the LOAD render
+ * pass for a batched frame draw versus the CLEAR one for a self-contained
+ * offscreen draw; `copy_out` closes the pass and appends image -> readback. */
+static int draw_record(mz_vk_ctx_t *c, const mz_vk_draw_t *d, uint32_t w, uint32_t h,
+                       mz_vk_target_t *tgt, const mz_vk_prep_t *prep,
+                       int load, int copy_out, char *err, size_t errlen) {
+    mz_vk_api_t *a = &c->a;
+    VkImageMemoryBarrier b;
+    VkBufferImageCopy reg;
+    VkDeviceSize voff = prep->vbo_off;
+    int neg = c->has_m1;
 
     memset(&b, 0, sizeof b);
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1439,8 +1689,9 @@ static int draw_record(mz_vk_ctx_t *c, const mz_vk_draw_t *d, uint32_t w, uint32
     b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.subresourceRange.levelCount = 1;
     b.subresourceRange.layerCount = 1;
-    if (!c->tex_skip_upload) {
-        b.image = c->tex_img;
+    if (prep->tex_upload && prep->tex) {
+        rp_end(c);
+        b.image = prep->tex->img;
         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         b.srcAccessMask = 0;
@@ -1449,12 +1700,13 @@ static int draw_record(mz_vk_ctx_t *c, const mz_vk_draw_t *d, uint32_t w, uint32
                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 
         memset(&reg, 0, sizeof reg);
+        reg.bufferOffset = prep->stage_off;
         reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         reg.imageSubresource.layerCount = 1;
-        reg.imageExtent.width = tw;
-        reg.imageExtent.height = th;
+        reg.imageExtent.width = prep->tw;
+        reg.imageExtent.height = prep->th;
         reg.imageExtent.depth = 1;
-        a->vkCmdCopyBufferToImage(c->cb, c->stage.buf, c->tex_img,
+        a->vkCmdCopyBufferToImage(c->cb, c->stage.buf, prep->tex->img,
                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
 
         b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1465,37 +1717,18 @@ static int draw_record(mz_vk_ctx_t *c, const mz_vk_draw_t *d, uint32_t w, uint32
                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
     }
 
-    {
-        VkClearValue cv;
-        VkRenderPassBeginInfo rbi;
-        VkDeviceSize voff = 0;
-        memset(&cv, 0, sizeof cv);
-        cv.color.float32[0] = ((d->clear >> 24) & 255) / 255.0f;
-        cv.color.float32[1] = ((d->clear >> 16) & 255) / 255.0f;
-        cv.color.float32[2] = ((d->clear >> 8) & 255) / 255.0f;
-        cv.color.float32[3] = (d->clear & 255) / 255.0f;
-        memset(&rbi, 0, sizeof rbi);
-        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        rbi.renderPass = load ? c->rp_load : c->rp;
-        rbi.framebuffer = tgt->fb;
-        rbi.renderArea.offset.x = 0;
-        rbi.renderArea.offset.y = 0;
-        rbi.renderArea.extent.width = w;
-        rbi.renderArea.extent.height = h;
-        rbi.clearValueCount = load ? 0 : 1;
-        rbi.pClearValues = load ? NULL : &cv;
-        a->vkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-        a->vkCmdSetViewport(c->cb, 0, 1, &vp);
-        a->vkCmdSetScissor(c->cb, 0, 1, &sc);
-        a->vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        a->vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pl, 0, 1,
-                                   &c->ds, 0, NULL);
-        a->vkCmdBindVertexBuffers(c->cb, 0, 1, &c->vbo.buf, &voff);
-        a->vkCmdDraw(c->cb, d->vert_count, 1, 0, 0);
-        a->vkCmdEndRenderPass(c->cb);
+    if (!c->rp_open) rp_begin(c, load, tgt, w, h, d->clear);
+    if (c->last_pipe != prep->pipe) {
+        a->vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, prep->pipe);
+        c->last_pipe = prep->pipe;
     }
+    a->vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pl, 0, 1,
+                               &prep->ds, 4, prep->dyn);
+    a->vkCmdBindVertexBuffers(c->cb, 0, 1, &c->vbo.buf, &voff);
+    a->vkCmdDraw(c->cb, d->vert_count, 1, 0, 0);
 
     if (copy_out) {
+        rp_end(c);
         b.image = tgt->img;
         b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -1514,10 +1747,7 @@ static int draw_record(mz_vk_ctx_t *c, const mz_vk_draw_t *d, uint32_t w, uint32
                                   c->rbuf.buf, 1, &reg);
     }
 
-    if (a->vkEndCommandBuffer(c->cb) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkEndCommandBuffer failed");
-        return -1;
-    }
+    (void)err; (void)errlen;
     g_last_flipped = neg;
     return 0;
 }
@@ -1540,10 +1770,52 @@ static int submit_wait(mz_vk_ctx_t *c, char *err, size_t errlen) {
         snprintf(err, errlen, "vkWaitForFences failed (%d)", (int)vr);
         return -1;
     }
-    /* One CPU<->GPU round trip per draw is the dominant cost of the current
-     * frame-batched API; count it so a change is measurable. */
+    /* One CPU<->GPU round trip per frame (was per draw); count it so a
+     * change stays measurable. */
     if (mz_perf_enabled) mz_perf_count(MZ_PERF_SUBMITS, 1);
+    retired_free_all(c);
     return 0;
+}
+
+static int cb_begin(mz_vk_ctx_t *c, char *err, size_t errlen) {
+    VkCommandBufferBeginInfo cbi;
+    if (c->a.vkResetCommandBuffer(c->cb, 0) != VK_SUCCESS) {
+        snprintf(err, errlen, "vkResetCommandBuffer failed");
+        return -1;
+    }
+    memset(&cbi, 0, sizeof cbi);
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (c->a.vkBeginCommandBuffer(c->cb, &cbi) != VK_SUCCESS) {
+        snprintf(err, errlen, "vkBeginCommandBuffer failed");
+        return -1;
+    }
+    c->cb_recording = 1;
+    c->rp_open = 0;
+    c->last_pipe = VK_NULL_HANDLE;
+    return 0;
+}
+
+static void rp_end(mz_vk_ctx_t *c);
+
+static int cb_end(mz_vk_ctx_t *c, char *err, size_t errlen) {
+    rp_end(c);
+    c->cb_recording = 0;
+    if (c->a.vkEndCommandBuffer(c->cb) != VK_SUCCESS) {
+        snprintf(err, errlen, "vkEndCommandBuffer failed");
+        return -1;
+    }
+    return 0;
+}
+
+/* Drop a recording command buffer on an error path (the frame is abandoned;
+ * the next operation resets it). */
+static void cb_abort(mz_vk_ctx_t *c) {
+    if (c->cb_recording) {
+        rp_end(c);
+        c->a.vkEndCommandBuffer(c->cb);
+        c->cb_recording = 0;
+    }
 }
 
 static void copy_out_rgba(mz_vk_ctx_t *c, uint8_t *out, uint32_t w, uint32_t h) {
@@ -1797,7 +2069,6 @@ static int frame_present_inner(char *err, size_t errlen) {
     mz_vk_api_t *a = &c->a;
     uint32_t idx = 0;
     VkResult r;
-    VkCommandBufferBeginInfo cbi;
     VkImageMemoryBarrier b;
     VkImageBlit bl;
     VkPresentInfoKHR pi;
@@ -1849,17 +2120,9 @@ static int frame_present_inner(char *err, size_t errlen) {
             return -1;
     }
 
-    if (a->vkResetCommandBuffer(c->cb, 0) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkResetCommandBuffer failed");
-        return -1;
-    }
-    memset(&cbi, 0, sizeof cbi);
-    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (a->vkBeginCommandBuffer(c->cb, &cbi) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkBeginCommandBuffer failed");
-        return -1;
-    }
+    /* The frame's clear pass and every draw are already recorded in c->cb;
+     * close the pass, append the blit and submit the whole frame once. */
+    rp_end(c);
     memset(&b, 0, sizeof b);
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1929,10 +2192,7 @@ static int frame_present_inner(char *err, size_t errlen) {
         a->vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b);
     }
-    if (a->vkEndCommandBuffer(c->cb) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkEndCommandBuffer failed");
-        return -1;
-    }
+    if (cb_end(c, err, errlen) != 0) return -1;
     if (submit_wait(c, err, errlen) != 0) return -1;
     if (dump_this) {
         char path[600];
@@ -1954,6 +2214,7 @@ static int frame_present_inner(char *err, size_t errlen) {
         return -1;
     }
     c->frame_active = 0;
+    c->frame_cb_open = 0;
     c->frame_tgt = NULL;
     return 0;
 }
@@ -1963,35 +2224,83 @@ int mz_vk_frame_present(char *err, size_t errlen) {
     if (rc != 0) {
         /* drop the frame so the next frame_begin can start clean instead of
          * being stuck on "frame already active" after a failed present */
+        cb_abort(&g_ctx);
         g_ctx.frame_active = 0;
+        g_ctx.frame_cb_open = 0;
         g_ctx.frame_tgt = NULL;
     }
     return rc;
+}
+
+/* Reset the per-frame descriptor pool and buffer arenas.  Only called when
+ * the queue is idle (every previous operation ended with submit_wait). */
+static int frame_arena_reset(mz_vk_ctx_t *c, char *err, size_t errlen) {
+    VkResult r;
+    if (!c->dp || !c->a.vkResetDescriptorPool) {
+        snprintf(err, errlen, "descriptor pool unavailable");
+        return -1;
+    }
+    /* The uniform arena is reserved for a whole frame up front: a descriptor
+     * set caches the UBO handle, so that buffer must not be replaced while
+     * draws are being recorded against it. */
+    if (dynbuf_ensure(c, &c->ubo, (VkDeviceSize)MZ_VK_UBO_STRIDE * MZ_VK_MAX_FRAME_DRAWS,
+                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, err, errlen) != 0)
+        return -1;
+    if (dynbuf_ensure(c, &c->vbo, (VkDeviceSize)MZ_VK_MAX_FRAME_DRAWS * 128,
+                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, err, errlen) != 0)
+        return -1;
+    if (dynbuf_ensure(c, &c->stage, 256 * 1024,
+                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, err, errlen) != 0)
+        return -1;
+    /* Descriptor sets are reused across frames; rebuild them only when a
+     * texture was evicted or the UBO was reallocated. */
+    if (c->ds_dirty || c->ds_ubo_buf != c->ubo.buf) {
+        r = c->a.vkResetDescriptorPool(c->dev, c->dp, 0);
+        if (r != VK_SUCCESS) {
+            snprintf(err, errlen, "vkResetDescriptorPool failed (%d)", (int)r);
+            return -1;
+        }
+        c->ds_cache_count = 0;
+        c->ds_dirty = 0;
+        c->ds_ubo_buf = c->ubo.buf;
+    }
+    c->frame_sets = 0;
+    c->ubo_used = 0;
+    c->vbo_used = 0;
+    c->stage_used = 0;
+    c->rp_open = 0;
+    ++c->frame_id;
+    return 0;
 }
 
 int mz_vk_offscreen(const mz_vk_draw_t *d, uint8_t *out, char *err, size_t errlen) {
     mz_vk_ctx_t *c = &g_ctx;
     const char *why = "?";
     mz_vk_target_t *tgt;
-    VkPipeline pipe;
-    uint32_t tw, th;
+    mz_vk_prep_t prep;
     VkDeviceSize rsize;
 
     if (err && errlen) err[0] = 0;
     if (!out) { snprintf(err, errlen, "null argument"); return -1; }
     if (draw_validate(d, 1, err, errlen) != 0) return -1;
     if (ctx_ensure(err, errlen) != 0) return -1;
+    if (frame_arena_reset(c, err, errlen) != 0) return -1;
 
     tgt = target_get(c, d->width, d->height, &why);
     if (!tgt) { snprintf(err, errlen, "%s", why); return -1; }
-    if (draw_prepare(c, d, d->width, d->height, &pipe, &tw, &th, err, errlen) != 0)
-        return -1;
     rsize = (VkDeviceSize)d->width * d->height * 4;
     if (dynbuf_ensure(c, &c->rbuf, rsize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, err, errlen) != 0)
         return -1;
-
-    if (draw_record(c, d, d->width, d->height, tgt, pipe, tw, th, 0, 1, err, errlen) != 0)
+    if (cb_begin(c, err, errlen) != 0) return -1;
+    if (draw_prepare(c, d, d->width, d->height, &prep, err, errlen) != 0) {
+        cb_abort(c);
         return -1;
+    }
+    if (draw_record(c, d, d->width, d->height, tgt, &prep, 0, 1, err, errlen) != 0) {
+        cb_abort(c);
+        return -1;
+    }
+    if (cb_end(c, err, errlen) != 0) return -1;
     if (submit_wait(c, err, errlen) != 0) return -1;
     copy_out_rgba(c, out, d->width, d->height);
     ++g_st.draws;
@@ -2002,105 +2311,69 @@ int mz_vk_frame_begin(uint32_t w, uint32_t h, uint32_t clear_rgba,
                       char *err, size_t errlen) {
     mz_vk_ctx_t *c = &g_ctx;
     const char *why = "?";
-    VkCommandBufferBeginInfo cbi;
-    VkClearValue cv;
-    VkRenderPassBeginInfo rbi;
 
     if (err && errlen) err[0] = 0;
     if (!w || !h) { snprintf(err, errlen, "bad frame size"); return -1; }
     if (ctx_ensure(err, errlen) != 0) return -1;
     if (c->frame_active) { snprintf(err, errlen, "frame already active"); return -1; }
+    if (frame_arena_reset(c, err, errlen) != 0) return -1;
 
     c->frame_tgt = target_get(c, w, h, &why);
     if (!c->frame_tgt) { snprintf(err, errlen, "%s", why); return -1; }
 
-    if (c->a.vkResetCommandBuffer(c->cb, 0) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkResetCommandBuffer failed");
-        return -1;
-    }
-    memset(&cbi, 0, sizeof cbi);
-    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (c->a.vkBeginCommandBuffer(c->cb, &cbi) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkBeginCommandBuffer failed");
-        return -1;
-    }
-    memset(&cv, 0, sizeof cv);
-    cv.color.float32[0] = ((clear_rgba >> 24) & 255) / 255.0f;
-    cv.color.float32[1] = ((clear_rgba >> 16) & 255) / 255.0f;
-    cv.color.float32[2] = ((clear_rgba >> 8) & 255) / 255.0f;
-    cv.color.float32[3] = (clear_rgba & 255) / 255.0f;
-    memset(&rbi, 0, sizeof rbi);
-    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rbi.renderPass = c->rp;
-    rbi.framebuffer = c->frame_tgt->fb;
-    rbi.renderArea.extent.width = w;
-    rbi.renderArea.extent.height = h;
-    rbi.clearValueCount = 1;
-    rbi.pClearValues = &cv;
-    c->a.vkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    c->a.vkCmdEndRenderPass(c->cb);
-    if (c->a.vkEndCommandBuffer(c->cb) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkEndCommandBuffer failed");
-        return -1;
-    }
-    if (submit_wait(c, err, errlen) != 0) return -1;
+    /* Start the frame's one command buffer and open the CLEAR pass.  All
+     * draws are appended to it (inside this same pass unless a texture upload
+     * forces a split) and the whole frame is submitted once by frame_present
+     * or frame_end, instead of one submit per triangle. */
+    if (cb_begin(c, err, errlen) != 0) { c->frame_tgt = NULL; return -1; }
+    rp_begin(c, 0, c->frame_tgt, w, h, clear_rgba);
 
     c->frame_w = w;
     c->frame_h = h;
     c->frame_active = 1;
+    c->frame_cb_open = 1;
     return 0;
 }
 
 int mz_vk_frame_draw(const mz_vk_draw_t *d, char *err, size_t errlen) {
     mz_vk_ctx_t *c = &g_ctx;
     mz_vk_draw_t local;
-    VkPipeline pipe;
-    uint32_t tw, th;
+    mz_vk_prep_t prep;
 
     if (err && errlen) err[0] = 0;
-    if (!c->frame_active) { snprintf(err, errlen, "no active frame"); return -1; }
+    if (!c->frame_active || !c->frame_cb_open) {
+        snprintf(err, errlen, "no active frame");
+        return -1;
+    }
     if (draw_validate(d, 0, err, errlen) != 0) return -1;
     local = *d;
     local.width = c->frame_w;
     local.height = c->frame_h;
-    if (draw_prepare(c, &local, c->frame_w, c->frame_h, &pipe, &tw, &th, err, errlen) != 0)
+    if (draw_prepare(c, &local, c->frame_w, c->frame_h, &prep, err, errlen) != 0)
         return -1;
-    if (draw_record(c, &local, c->frame_w, c->frame_h, c->frame_tgt, pipe,
-                    tw, th, 1, 0, err, errlen) != 0)
+    if (draw_record(c, &local, c->frame_w, c->frame_h, c->frame_tgt, &prep,
+                    1, 0, err, errlen) != 0)
         return -1;
-    if (submit_wait(c, err, errlen) != 0) return -1;
     ++g_st.draws;
     return 0;
 }
 
 int mz_vk_frame_end(uint8_t *out, char *err, size_t errlen) {
     mz_vk_ctx_t *c = &g_ctx;
-    VkCommandBufferBeginInfo cbi;
     VkImageMemoryBarrier b;
     VkBufferImageCopy reg;
     VkDeviceSize rsize;
 
     if (err && errlen) err[0] = 0;
-    if (!c->frame_active || !c->frame_tgt) {
+    if (!c->frame_active || !c->frame_tgt || !c->frame_cb_open) {
         snprintf(err, errlen, "no active frame");
         return -1;
     }
+    rp_end(c);                  /* end the frame pass before the transfer ops */
     rsize = (VkDeviceSize)c->frame_w * c->frame_h * 4;
     if (dynbuf_ensure(c, &c->rbuf, rsize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, err, errlen) != 0)
-        return -1;
+        goto fail;
 
-    if (c->a.vkResetCommandBuffer(c->cb, 0) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkResetCommandBuffer failed");
-        return -1;
-    }
-    memset(&cbi, 0, sizeof cbi);
-    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (c->a.vkBeginCommandBuffer(c->cb, &cbi) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkBeginCommandBuffer failed");
-        return -1;
-    }
     memset(&b, 0, sizeof b);
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -2124,14 +2397,18 @@ int mz_vk_frame_end(uint8_t *out, char *err, size_t errlen) {
     c->a.vkCmdCopyImageToBuffer(c->cb, c->frame_tgt->img,
                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                 c->rbuf.buf, 1, &reg);
-    if (c->a.vkEndCommandBuffer(c->cb) != VK_SUCCESS) {
-        snprintf(err, errlen, "vkEndCommandBuffer failed");
-        return -1;
-    }
-    if (submit_wait(c, err, errlen) != 0) return -1;
+    if (cb_end(c, err, errlen) != 0) goto fail;
+    if (submit_wait(c, err, errlen) != 0) goto fail;
     if (out) copy_out_rgba(c, out, c->frame_w, c->frame_h);
 
     c->frame_active = 0;
+    c->frame_cb_open = 0;
     c->frame_tgt = NULL;
     return 0;
+fail:
+    cb_abort(c);
+    c->frame_active = 0;
+    c->frame_cb_open = 0;
+    c->frame_tgt = NULL;
+    return -1;
 }

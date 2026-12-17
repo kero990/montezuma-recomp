@@ -89,9 +89,10 @@ EXE 所在目录会成为进程 cwd，并映射为 guest 的 `C:\`（游戏用 `
 无签名 `.ipa`），并已由 GitHub Actions 在 ubuntu / macOS runner 上实际编出。
 **安装包不含任何游戏数据**（版权受限、体积大）：Android 首次启动弹出系统
 文件夹选择器，用户选择包含 `TheTreasuresofMontezuma.exe` 的目录后复制到应用私有目录；
-iOS 由用户通过“文件”App / Finder 文件共享放进应用的 Documents；Linux 包用
-`./run-game.sh <游戏目录>` 启动。iOS 的 `.ipa` 在**巨魔（TrollStore）**设备上直接用
-TrollStore 打开即可安装（TrollStore 会自行伪签名）。步骤、脚本与已知限制见
+iOS 首次启动显示原生导入引导页，按提示通过“文件”App / Finder 文件共享把游戏放进
+应用的 Documents 后点“重新检查”；Linux 包用 `./run-game.sh <游戏目录>` 启动。
+iOS 的 `.ipa` 在**巨魔（TrollStore）**设备上直接用 TrollStore 打开即可安装
+（TrollStore 会自行伪签名）。步骤、脚本与已知限制见
 [docs/BUILD-MOBILE.md](docs/BUILD-MOBILE.md)：
 
 ```sh

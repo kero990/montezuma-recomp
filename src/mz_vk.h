@@ -93,6 +93,11 @@ typedef struct {
      * GPU upload are skipped.  The caller must supply a different key whenever
      * the pixels change (the shim hashes the converted RGBA8 bytes). */
     uint64_t tex_key;
+
+    /* Optional precomputed mz_sg_code_key() of vs_spv / ps_spv.  The pipeline
+     * cache is keyed by these hashes; supplying them avoids hashing the
+     * SPIR-V byte by byte on every triangle.  0 = compute from the bytes. */
+    uint64_t vs_key, ps_key;
 } mz_vk_draw_t;
 
 /* Build the persistent context.  Idempotent; returns 0 when a device is
