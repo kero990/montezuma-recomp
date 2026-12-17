@@ -66,7 +66,9 @@ typedef struct {
     uint32_t frames;       /* sample frames (not bytes) */
     uint32_t rate;
     uint32_t loop;
+    uint32_t max;          /* max simultaneous playbacks (0 = unlimited) */
     uint32_t handle;
+    int freed;             /* slot recycled by StreamFree */
     float vol;             /* set before the first play, inherited by each channel */
     float pan;
 } sample_t;
@@ -77,6 +79,9 @@ static int g_nsmp;
 typedef struct {
     int active;
     sample_t *s;
+    uint32_t handle;       /* HCHANNEL handed to the guest; unique per playback */
+    uint32_t seq;          /* start order, for voice stealing */
+    int is_stream;         /* started by StreamPlay (don't steal while SFX exist) */
     double pos;            /* fractional source frame */
     double step;           /* source rate / output rate */
     float vol;             /* 0..1 */
@@ -85,6 +90,8 @@ typedef struct {
 } chan_t;
 
 static chan_t g_ch[MAX_CHANNELS];
+static uint32_t g_chan_seq;
+static uint32_t g_chan_handle = 0x00100001u;   /* above the sample handles (0x0001xxxx) */
 static SDL_AudioDeviceID g_dev;
 static int g_out_rate = OUT_RATE;
 
@@ -298,26 +305,36 @@ static int dev_open(void) {
 /* ------------------------------------------------------------- handle table */
 static sample_t *by_handle(uint32_t h) {
     if (!h) return NULL;
-    for (int i = 0; i < g_nsmp; i++) if (g_smp[i].handle == h) return &g_smp[i];
+    for (int i = 0; i < g_nsmp; i++)
+        if (!g_smp[i].freed && g_smp[i].handle == h) return &g_smp[i];
     return NULL;
 }
 
-static uint32_t add_sample(int16_t *pcm, uint32_t frames, uint32_t rate, uint32_t loop) {
-    if (g_nsmp >= MAX_SAMPLES) { free(pcm); return 0; }
-    sample_t *s = &g_smp[g_nsmp];
+static uint32_t add_sample(int16_t *pcm, uint32_t frames, uint32_t rate, uint32_t loop, uint32_t max) {
+    /* Streams are created and freed as the music changes; recycle their slots
+     * instead of leaking them, or the menu would run out of the 256 slots
+     * after enough track switches and silently lose all sound. */
+    int idx = -1;
+    for (int i = 0; i < g_nsmp; i++) if (g_smp[i].freed) { idx = i; break; }
+    if (idx < 0) {
+        if (g_nsmp >= MAX_SAMPLES) { free(pcm); return 0; }
+        idx = g_nsmp++;
+    }
+    sample_t *s = &g_smp[idx];
+    memset(s, 0, sizeof *s);
     s->pcm = pcm;
     s->frames = frames;
     s->rate = rate ? rate : OUT_RATE;
     s->loop = loop;
+    s->max = max;
     s->vol = 1.0f;
     s->pan = 0.0f;
-    s->handle = 0x00010001u + (uint32_t)g_nsmp * 4u;
-    g_nsmp++;
+    s->handle = 0x00010001u + (uint32_t)idx * 4u;
     return s->handle;
 }
 
 /* Load a file the guest names, honouring BASS's offset/length window. */
-static uint32_t load_file(const char *guest_path, uint32_t off, uint32_t len, uint32_t loop, const char *what) {
+static uint32_t load_file(const char *guest_path, uint32_t off, uint32_t len, uint32_t loop, uint32_t max, const char *what) {
     char host[1024];
     if (!guest_path || !guest_path[0] || !hle_host_path(guest_path, host, sizeof host)) {
         if (bass_trace() || guest_path) fprintf(stderr, "[bass] %s: cannot open %s\n", what, guest_path ? guest_path : "(null)");
@@ -347,56 +364,143 @@ static uint32_t load_file(const char *guest_path, uint32_t off, uint32_t len, ui
         if (bass_trace()) fprintf(stderr, "[bass] %s: %s is neither PCM wav nor ogg vorbis\n", what, guest_path);
         return 0;
     }
-    uint32_t h = add_sample(pcm, frames, rate, loop);
+    uint32_t h = add_sample(pcm, frames, rate, loop, max);
     if (bass_trace())
         fprintf(stderr, "[bass] %s(%s) -> %08X  %u frames @%u Hz %.2fs%s\n",
                 what, guest_path, h, frames, rate, (double)frames / rate, loop ? " loop" : "");
     return h;
 }
 
-/* Start a channel for `s`. Returns nonzero when one was free. */
-static int chan_start(sample_t *s, int loop) {
+static uint32_t next_chan_handle(void) {
+    uint32_t h = g_chan_handle;
+    g_chan_handle += 4u;
+    if ((g_chan_handle & 0xFFF00000u) != 0x00100000u) g_chan_handle = 0x00100001u;
+    return h;
+}
+
+/* Start a channel for `s` and return its new HCHANNEL (0 when it could not
+ * start). BASS 1.x hands back a channel handle distinct from the sample
+ * handle, and the game is built around that: SamplePlay/SamplePlayEx return
+ * values are stored in a per-bank slot table and later passed to
+ * ChannelSetAttributes / ChannelStop / ChannelIsActive. Returning a constant
+ * (or the sample handle) made every volume update and stop a no-op, so
+ * looping/long sounds could never be turned off. */
+static uint32_t chan_start(sample_t *s, int is_stream, double start_frame,
+                           int have_vol, float vol, int have_pan, float pan, int loop) {
     if (!s || !g_dev) return 0;
     int slot = -1;
     chan_lock();
-    for (int i = 0; i < MAX_CHANNELS; i++) if (!g_ch[i].active) { slot = i; break; }
-    if (slot < 0) {                                  /* steal the oldest-ish voice */
-        for (int i = 0; i < MAX_CHANNELS; i++) if (g_ch[i].s) { slot = i; break; }
-        if (slot < 0) slot = 0;
+    /* BASS_SampleLoad(..., max, ...): at most `max` simultaneous voices of
+     * one sample; a new play replaces the oldest one. Without this, repeated
+     * triggers of the same effect pile up when the game never stops them. */
+    if (s->max > 0u) {
+        int n = 0, oldest = -1;
+        uint32_t oldest_seq = 0xFFFFFFFFu;
+        for (int i = 0; i < MAX_CHANNELS; i++)
+            if (g_ch[i].active && g_ch[i].s == s) {
+                n++;
+                if (g_ch[i].seq < oldest_seq) { oldest_seq = g_ch[i].seq; oldest = i; }
+            }
+        if (n >= (int)s->max && oldest >= 0) slot = oldest;
+    }
+    if (slot < 0)
+        for (int i = 0; i < MAX_CHANNELS; i++) if (!g_ch[i].active) { slot = i; break; }
+    if (slot < 0) {
+        /* Steal the oldest non-stream voice; only fall back to a stream when
+         * every slot is one (the game polls ChannelIsActive on the music
+         * stream to drive its track switch, so dropping it ends the score). */
+        uint32_t best = 0xFFFFFFFFu;
+        for (int i = 0; i < MAX_CHANNELS; i++)
+            if (!g_ch[i].is_stream && g_ch[i].seq < best) { best = g_ch[i].seq; slot = i; }
+        if (slot < 0) {
+            for (int i = 0; i < MAX_CHANNELS; i++)
+                if (g_ch[i].seq < best) { best = g_ch[i].seq; slot = i; }
+            if (slot < 0) slot = 0;
+        }
     }
     chan_t *ch = &g_ch[slot];
     ch->s = s;
-    ch->pos = 0.0;
+    ch->handle = next_chan_handle();
+    ch->seq = ++g_chan_seq;
+    ch->is_stream = is_stream;
+    ch->pos = start_frame > 0.0 ? start_frame : 0.0;
     ch->step = (double)s->rate / (double)g_out_rate;
-    ch->vol = s->vol;                  /* a volume set before the first play */
-    ch->pan = s->pan;
-    ch->loop = loop || (s->loop != 0);
+    ch->vol = have_vol ? vol : s->vol;     /* a volume set before the first play */
+    ch->pan = have_pan ? pan : s->pan;
+    ch->loop = loop;
     ch->active = 1;
+    uint32_t handle = ch->handle;
+    float shown_vol = ch->vol, shown_pan = ch->pan;
+    int shown_loop = ch->loop;
     chan_unlock();
     if (bass_trace())
-        fprintf(stderr, "[bass] play %08X  %u frames %.2fs vol=%.2f pan=%.2f%s\n",
-                s->handle, s->frames, (double)s->frames / s->rate,
-                ch->vol, ch->pan, ch->loop ? " loop" : "");
-    return 1;
+        fprintf(stderr, "[bass] play %08X ch=%08X  %u frames %.2fs vol=%.2f pan=%.2f%s%s\n",
+                s->handle, handle, s->frames, (double)s->frames / s->rate,
+                shown_vol, shown_pan, shown_loop ? " loop" : "",
+                is_stream ? " stream" : "");
+    return handle;
 }
 
-static void chan_stop_sample(uint32_t handle) {
+static chan_t *chan_by_handle(uint32_t handle) {
+    if (!handle) return NULL;
+    for (int i = 0; i < MAX_CHANNELS; i++)
+        if (g_ch[i].active && g_ch[i].handle == handle) return &g_ch[i];
+    return NULL;
+}
+
+static int chan_stop_handle(uint32_t handle) {
+    int n = 0;
+    if (!handle) return 0;
+    chan_lock();
+    for (int i = 0; i < MAX_CHANNELS; i++)
+        if (g_ch[i].active && g_ch[i].handle == handle) {
+            g_ch[i].active = 0;
+            g_ch[i].s = NULL;
+            n++;
+        }
+    chan_unlock();
+    return n;
+}
+
+static int chan_stop_sample(uint32_t handle) {
+    int n = 0;
+    if (!handle) return 0;
     chan_lock();
     for (int i = 0; i < MAX_CHANNELS; i++)
         if (g_ch[i].active && g_ch[i].s && g_ch[i].s->handle == handle) {
             g_ch[i].active = 0;
             g_ch[i].s = NULL;
+            n++;
         }
     chan_unlock();
+    return n;
 }
 
+/* Active check for a handle: a playback channel handle (what SamplePlay /
+ * SamplePlayEx / StreamPlay returned) or a sample/stream handle (the stream
+ * functions identify their channel by the stream handle). */
 static int sample_playing(uint32_t handle) {
     int playing = 0;
+    if (!handle) return 0;
     chan_lock();
     for (int i = 0; i < MAX_CHANNELS; i++)
-        if (g_ch[i].active && g_ch[i].s && g_ch[i].s->handle == handle) { playing = 1; break; }
+        if (g_ch[i].active && g_ch[i].s &&
+            (g_ch[i].handle == handle || g_ch[i].s->handle == handle)) { playing = 1; break; }
     chan_unlock();
     return playing;
+}
+
+/* Resolve a channel handle to its sample when the caller may still be holding
+ * the sample/stream handle (channel queries accept both in BASS 1.x). */
+static sample_t *sample_of_handle(uint32_t handle) {
+    sample_t *s = by_handle(handle);
+    if (s) return s;
+    sample_t *r = NULL;
+    chan_lock();
+    chan_t *ch = chan_by_handle(handle);
+    if (ch) r = ch->s;
+    chan_unlock();
+    return r;
 }
 
 /* --------------------------------------------------------------- the shims */
@@ -427,28 +531,39 @@ static void b_SampleLoad(void) {        /* (mem, file, offset, length, max, flag
         int16_t *pcm = NULL;
         uint32_t frames = 0, rate = 0;
         if (audio_decode((const uint8_t *)hle_ptr(A32(1)), len, &pcm, &frames, &rate)) {
-            RET(add_sample(pcm, frames, rate, flags & BASS_SAMPLE_LOOP), 6);
+            RET(add_sample(pcm, frames, rate, flags & BASS_SAMPLE_LOOP, A32(4)), 6);
             return;
         }
         RET(0, 6);
         return;
     }
-    uint32_t h = load_file(ASTR(1), off, len, flags & BASS_SAMPLE_LOOP, "SampleLoad");
+    uint32_t h = load_file(ASTR(1), off, len, flags & BASS_SAMPLE_LOOP, A32(4), "SampleLoad");
     RET(h, 6);
 }
-static void b_SamplePlay(void) {        /* (handle) */
-    chan_start(by_handle(A32(0)), 0);
-    RET(A32(0), 1);                     /* BASS answers with the handle */
-}
-static void b_SamplePlayEx(void) {      /* (handle, start, loop, max, flags, ...) - 6 args in BASS 1.x */
+static void b_SamplePlay(void) {        /* (handle) -> HCHANNEL */
     sample_t *s = by_handle(A32(0));
-    chan_start(s, A32(2) != 0);
-    /* BASS 1.x pushes six dwords (the game passes volume in the 5th): a
-     * stdcall callee pops all of them. Popping 4 left 8 bytes on the guest
-     * stack per call; sub_004FFDC0's epilogue then popped its saved
-     * edi/esi/ebx from shifted slots (ebx = the caller's edi = the card
-     * index), and the caller crashed on its next ebx deref. */
-    RET(1, 6);
+    uint32_t h = chan_start(s, 0, 0.0, 0, 0.0f, 0, 0.0f, s && s->loop);
+    RET(h, 1);
+}
+static void b_SamplePlayEx(void) {      /* (handle, start, loop, max, pan/vol..., ...) - 6 args in BASS 1.x */
+    uint32_t sh = A32(0);
+    int32_t start = (int32_t)A32(1);
+    int32_t a2 = (int32_t)A32(2), a3 = (int32_t)A32(3), a4 = (int32_t)A32(4), a5 = (int32_t)A32(5);
+    sample_t *s = by_handle(sh);
+    if (bass_trace())
+        fprintf(stderr, "[bass] SamplePlayEx(%08X start=%d a2=%d a3=%d a4=%d a5=%d)\n",
+                sh, start, a2, a3, a4, a5);
+    /* BASS 1.x pushes six dwords: a stdcall callee pops all of them (with 4
+     * the guest stack drifted 8 bytes per call, shifting sub_004FFDC0's
+     * epilogue and crashing the caller on its next ebx deref).
+     * The game passes a2 = -1 for every one-shot cue while its soundtrack is
+     * played through StreamPlay, so only a positive loop count or the
+     * sample's own BASS_SAMPLE_LOOP flag loops. Reading -1 as "loop forever"
+     * left each cue (red-totem blast, no-moves shuffle) looping for the rest
+     * of the level and stacking on every trigger. */
+    int loop = (s && s->loop) || a2 > 0;
+    uint32_t h = chan_start(s, 0, start > 0 ? (double)start : 0.0, 0, 0.0f, 0, 0.0f, loop);
+    RET(h, 6);
 }
 static void b_StreamCreateFile(void) {  /* (mem, file, offset, length, flags) */
     uint32_t mem = A32(0), off = A32(2), len = A32(3);
@@ -456,36 +571,65 @@ static void b_StreamCreateFile(void) {  /* (mem, file, offset, length, flags) */
         int16_t *pcm = NULL;
         uint32_t frames = 0, rate = 0;
         if (audio_decode((const uint8_t *)hle_ptr(A32(1)), len, &pcm, &frames, &rate)) {
-            RET(add_sample(pcm, frames, rate, 0), 5);
+            RET(add_sample(pcm, frames, rate, 0, 0), 5);
             return;
         }
         RET(0, 5);
         return;
     }
-    RET(load_file(ASTR(1), off, len, 0, "StreamCreateFile"), 5);
+    RET(load_file(ASTR(1), off, len, 0, 0, "StreamCreateFile"), 5);
 }
 static void b_StreamPlay(void) {        /* (handle, restart, flags) */
-    sample_t *s = by_handle(A32(0));
-    if (A32(1)) chan_stop_sample(A32(0));
-    chan_start(s, 0);
+    uint32_t h = A32(0);
+    sample_t *s = by_handle(h);
+    if (A32(1) || !sample_playing(h)) {
+        if (A32(1)) chan_stop_sample(h);
+        /* BASS_StreamPlay's flags carry the loop request: the game passes
+         * BASS_SAMPLE_LOOP (4) for its soundtrack, which previously stopped
+         * after one pass. */
+        chan_start(s, 1, 0.0, 0, 0.0f, 0, 0.0f, (s && s->loop) || (A32(2) & BASS_SAMPLE_LOOP));
+    }
     RET(1, 3);
 }
-static void b_StreamFree(void) { chan_stop_sample(A32(0)); RET(1, 1); }
+static void b_StreamFree(void) {
+    uint32_t h = A32(0);
+    chan_stop_sample(h);
+    sample_t *s = by_handle(h);
+    if (s) {
+        chan_lock();
+        int in_use = 0;
+        for (int i = 0; i < MAX_CHANNELS; i++)
+            if (g_ch[i].active && g_ch[i].s == s) in_use = 1;
+        sample_t *pcm_owner = s;
+        if (!in_use) {
+            free(pcm_owner->pcm);
+            pcm_owner->pcm = NULL;
+            pcm_owner->frames = 0;
+            pcm_owner->freed = 1;
+        }
+        chan_unlock();
+        if (bass_trace() && !in_use)
+            fprintf(stderr, "[bass] StreamFree(%08X) recycled slot\n", h);
+    }
+    RET(1, 1);
+}
 
 /* --- channel queries --- */
-/* BASS_SAMPLE* out: the real length (the guest loops on it) and the 1.x field
- * order, so a caller that divides by `length` gets something sane. */
+/* BASS_SAMPLE* out: the 1.x structure has plain DWORD volume (0..100) and
+ * LONG pan (-100..100) after freq; the game reads the volume back as an int
+ * (sub_004FF8F0 writes fistp(float*100) into field 1) and edits it with
+ * SampleSetInfo, so floats here would hand it 0x3F800000 as a volume. */
 static void b_SampleGetInfo(void) {     /* (handle, info) */
     uint32_t p = A32(1);
     sample_t *s = by_handle(A32(0));
     if (p) {
         memset(hle_ptr(p), 0, BASS_SAMPLE_SIZE);
         MEM32(p)      = s ? s->rate : OUT_RATE;      /* freq */
-        *(float *)hle_ptr(p + 4)  = 1.0f;            /* volume */
-        *(float *)hle_ptr(p + 8)  = 0.0f;            /* pan */
+        MEM32(p + 4)  = s ? (uint32_t)(s->vol * 100.0f + 0.5f) : 100u;   /* volume 0..100 */
+        MEM32(p + 8)  = s ? (uint32_t)(int32_t)(s->pan * 100.0f) : 0u;   /* pan -100..100 */
         MEM32(p + 12) = s ? s->loop : 0;             /* flags */
         MEM32(p + 16) = s ? s->frames : 1;           /* length: samples */
-        MEM32(p + 20) = 1;                           /* max: simultaneous */
+        MEM32(p + 20) = 8;                           /* max: simultaneous */
         MEM32(p + 24) = 16;                          /* origres: 16 bit */
     }
     RET(1, 2);
@@ -493,7 +637,12 @@ static void b_SampleGetInfo(void) {     /* (handle, info) */
 static void b_SampleSetInfo(void) {     /* (handle, info) */
     uint32_t p = A32(1);
     sample_t *s = by_handle(A32(0));
-    if (s && p) s->loop = MEM32(p + 12) & BASS_SAMPLE_LOOP;
+    if (s && p) {
+        int32_t vol = (int32_t)MEM32(p + 4), pan = (int32_t)MEM32(p + 8);
+        s->loop = MEM32(p + 12) & BASS_SAMPLE_LOOP;
+        if (vol >= 0) s->vol = vol > 100 ? 1.0f : (float)vol / 100.0f;
+        if (pan >= -100 && pan <= 100) s->pan = (float)pan / 100.0f;
+    }
     RET(1, 2);
 }
 
@@ -502,7 +651,7 @@ static void b_SampleSetInfo(void) {     /* (handle, info) */
  * playback rate. */
 static void b_ChannelGetInfo(void) {    /* (handle, info) */
     uint32_t p = A32(1);
-    sample_t *s = by_handle(A32(0));
+    sample_t *s = sample_of_handle(A32(0));
     if (p) {
         memset(hle_ptr(p), 0, BASS_CHANNELINFO_SIZE);
         MEM32(p)      = s ? s->rate : OUT_RATE;      /* freq */
@@ -513,47 +662,74 @@ static void b_ChannelGetInfo(void) {    /* (handle, info) */
     RET(1, 2);
 }
 /* The game polls this to decide when the current piece is over and the next
- * one starts, so it has to report what the mixer really is doing. */
+ * one starts, so it has to report what the mixer really is doing. Accepts a
+ * playback channel handle as well as a sample/stream handle. */
 static void b_ChannelIsActive(void) {   /* (handle) */
     uint32_t h = A32(0);
     RET(sample_playing(h) ? BASS_ACTIVE_PLAYING : BASS_ACTIVE_STOPPED, 1);
 }
-static void b_ChannelStop(void) { chan_stop_sample(A32(0)); RET(1, 1); }
+/* A playback channel handle stops just that voice; a sample/stream handle
+ * stops every active channel of that sample (how the game stops/frees its
+ * music stream, whose handle doubles as its channel handle). */
+static void b_ChannelStop(void) {
+    uint32_t h = A32(0);
+    if (!chan_stop_handle(h)) chan_stop_sample(h);
+    RET(1, 1);
+}
 
 /* (handle, freq, volume, pan). BASS 1.x takes volume 0..100 and pan -100..100;
  * some callers pass the 2.x fixed-point scale (0..10000) instead, so anything
- * above 100 is read that way rather than clamped to full volume. */
+ * above 100 is read that way rather than clamped to full volume. Both accept
+ * -101 for "leave unchanged" (the game passes pan = -101 on every volume
+ * update). A channel handle from SamplePlay/SamplePlayEx addresses that one
+ * voice; a sample/stream handle addresses the sample defaults and all of its
+ * active voices. */
 static void b_ChannelSetAttributes(void) {
     uint32_t h = A32(0);
     int32_t vol = (int32_t)A32(2), pan = (int32_t)A32(3);
-    float v = vol > 100 ? (float)vol / 10000.0f : (float)vol / 100.0f;
-    if (v < 0) v = 0;
-    if (v > 1) v = 1;
-
-    /* BASS 1.x spells "leave pan alone" as -101 and the game passes it on every
-     * volume change: reading that as -1.0 put the music in the left speaker
-     * only, which is both wrong and loud enough to clip. */
+    int have_vol = vol != -101;
     int have_pan = pan != -101;
-    float pn = have_pan ? (pan > 100 ? (float)pan / 10000.0f : (float)pan / 100.0f) : 0.0f;
-    if (pn < -1) pn = -1;
-    if (pn > 1) pn = 1;
+    float v = 0.0f, pn = 0.0f;
+    if (have_vol) {
+        v = vol > 100 ? (float)vol / 10000.0f : (float)vol / 100.0f;
+        if (v < 0) v = 0;
+        if (v > 1) v = 1;
+    }
+    if (have_pan) {
+        pn = pan > 100 ? (float)pan / 10000.0f : (float)pan / 100.0f;
+        if (pn < -1) pn = -1;
+        if (pn > 1) pn = 1;
+    }
 
     chan_lock();
-    sample_t *s = by_handle(h);
-    if (s) {                                 /* set before the first play: inherited */
-        s->vol = v;
-        if (have_pan) s->pan = pn;
-    }
-    for (int i = 0; i < MAX_CHANNELS; i++)
-        if (g_ch[i].active && g_ch[i].s && g_ch[i].s->handle == h) {
-            g_ch[i].vol = v;
-            if (have_pan) g_ch[i].pan = pn;
+    int matched = 0;
+    for (int i = 0; i < MAX_CHANNELS; i++) {
+        chan_t *ch = &g_ch[i];
+        if (ch->active && ch->handle == h) {
+            if (have_vol) ch->vol = v;
+            if (have_pan) ch->pan = pn;
+            matched = 1;
+            break;
         }
+    }
+    if (!matched) {
+        sample_t *s = by_handle(h);
+        if (s) {                                 /* set before the first play: inherited */
+            if (have_vol) s->vol = v;
+            if (have_pan) s->pan = pn;
+        }
+        for (int i = 0; i < MAX_CHANNELS; i++)
+            if (g_ch[i].active && g_ch[i].s && g_ch[i].s->handle == h) {
+                if (have_vol) g_ch[i].vol = v;
+                if (have_pan) g_ch[i].pan = pn;
+            }
+    }
     chan_unlock();
 
     if (bass_trace())
-        fprintf(stderr, "[bass] SetAttr(%08X freq=%u vol=%d pan=%d) -> %.2f%s\n",
-                h, A32(1), vol, pan, v, have_pan ? "" : " (pan unchanged)");
+        fprintf(stderr, "[bass] SetAttr(%08X freq=%u vol=%d pan=%d) -> %.2f%s%s\n",
+                h, A32(1), vol, pan, v, have_vol ? "" : " (vol unchanged)",
+                have_pan ? "" : " (pan unchanged)");
     RET(1, 4);
 }
 static void b_ChannelGetData(void) {    /* (handle, buffer, length) */
@@ -571,11 +747,16 @@ static void b_ChannelGetPosition(void) { /* (handle) */
     uint32_t h = A32(0);
     uint64_t bytes = 0;
     chan_lock();
-    for (int i = 0; i < MAX_CHANNELS; i++)
-        if (g_ch[i].active && g_ch[i].s && g_ch[i].s->handle == h) {
-            bytes = (uint64_t)(g_ch[i].pos * 4.0);
-            break;
-        }
+    chan_t *ch = chan_by_handle(h);
+    if (ch) {
+        bytes = (uint64_t)(ch->pos * 4.0);
+    } else {
+        for (int i = 0; i < MAX_CHANNELS; i++)
+            if (g_ch[i].active && g_ch[i].s && g_ch[i].s->handle == h) {
+                bytes = (uint64_t)(g_ch[i].pos * 4.0);
+                break;
+            }
+    }
     chan_unlock();
     g_edx = (uint32_t)(bytes >> 32);
     RET((uint32_t)bytes, 1);
@@ -585,7 +766,7 @@ static void b_ChannelGetPosition(void) { /* (handle) */
  * g_fp_top) rather than RECOMP_X87_RING, so do the push by hand like
  * fp_push_impl does. pos is a QWORD in edx:eax order on the stack. */
 static void b_ChannelBytes2Seconds(void) {   /* (handle, pos:lo, pos:hi) */
-    sample_t *s = by_handle(A32(0));
+    sample_t *s = sample_of_handle(A32(0));
     uint64_t pos = ((uint64_t)A32(2) << 32) | A32(1);
     double secs = s && s->rate ? (double)pos / ((double)s->rate * 4.0) : 0.0;
 #ifndef RECOMP_X87_RING

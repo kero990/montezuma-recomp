@@ -29,7 +29,7 @@ endif()
 # Until the port is playable end to end every release is a pre-release tag
 # (v0.1.3-pre.1, v0.1.3-pre.2, v0.1.3-pre.3, ...); CI marks those GitHub
 # releases as pre-releases. Override with -DMONTEZUMA_VERSION=... for a tag build.
-set(MONTEZUMA_VERSION "${PROJECT_VERSION}-pre.6" CACHE STRING
+set(MONTEZUMA_VERSION "${PROJECT_VERSION}-pre.7" CACHE STRING
     "Port version string (the git tag is v<MONTEZUMA_VERSION>)")
 
 set(CMAKE_C_STANDARD 17)

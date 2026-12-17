@@ -104,9 +104,13 @@ int main(int argc, char **argv) {
 #if !defined(__ANDROID__) && !defined(MZ_IOS)
     if (argc < 2) { usage(argv[0]); return 64; }
 #else
-    /* Android: make the fprintf(stderr, ...) diagnostics visible in logcat. */
+    /* Android: make the fprintf(stderr, ...) diagnostics visible in logcat.
+     * iOS: redirect stderr to Documents/montezuma.log. The stage markers let
+     * a device with no debugger report how far startup got before a crash. */
+    fprintf(stderr, "[stage] main entered\n");
     mz_platform_log_init();
 #endif
+    fprintf(stderr, "[stage] after log init\n");
     fprintf(stderr, "[montezuma] version %s\n", MONTEZUMA_VERSION);
 
     /* Mobile: the CPU rasteriser cannot drive a phone in real time, so the
@@ -123,7 +127,9 @@ int main(int argc, char **argv) {
     /* Register every Win32 shim, then the D3D8 layer. Order matters: d3d8
      * overwrites the pseudo-module so GetProcAddress("Direct3DCreate8") works. */
     recomp_host_init();
+    fprintf(stderr, "[stage] host init done\n");
     crash_trace_install();
+    fprintf(stderr, "[stage] crash handler installed\n");
     /* A missed indirect jump that lands on a continuation inside a lifted body
      * is the guest's longjmp (0x592040) returning into it; hand it to the
      * landing pads the patched functions install. See src/montezuma_jmp.h. */
@@ -164,7 +170,10 @@ int main(int argc, char **argv) {
      * avoids having to recreate the surface afterwards). */
     const char *game_exe;
     {
-        const char *exe = mz_platform_game_exe(argc > 1 ? argv[1] : NULL);
+        const char *exe;
+        fprintf(stderr, "[stage] resolving game EXE\n");
+        exe = mz_platform_game_exe(argc > 1 ? argv[1] : NULL);
+        fprintf(stderr, "[stage] game EXE resolved: %s\n", exe ? exe : "(none)");
         if (!exe) {
             fprintf(stderr, "[montezuma] no game data (see docs/BUILD-MOBILE.md)\n");
             return 1;

@@ -46,6 +46,7 @@ void mz_ios_log_init(void)
 /* ------------------------------------------------------------------------- */
 static BOOL mz_guide_done;
 static int mz_guide_retry;
+static NSString *mz_ios_guide_reason;
 
 @interface MZImportGuideController : UIViewController
 @end
@@ -94,7 +95,12 @@ static int mz_guide_retry;
     body.textColor = [UIColor colorWithWhite:0.93f alpha:1.0f];
     body.font = [UIFont systemFontOfSize:16.0];
     body.textContainerInset = UIEdgeInsetsMake(0.0, 0.0, 0.0, 0.0);
-    body.text =
+    NSString *detail = @"";
+    if (mz_ios_guide_reason != nil && mz_ios_guide_reason.length > 0) {
+        detail = [NSString stringWithFormat:@"\n\n⚠️ 当前检测到的问题：%@\n", mz_ios_guide_reason];
+    }
+    body.text = [NSString stringWithFormat:@"%@%@",
+        detail,
         @"本应用不包含游戏本体，需要你把原版游戏文件拷贝到本应用的文件夹中。\n\n"
          "方法一：在 iPhone / iPad 上操作\n"
          "1. 打开“文件” App，点“浏览”。\n"
@@ -106,7 +112,7 @@ static int mz_guide_retry;
          "• macOS：用数据线连接设备，在“访达”侧边栏选择设备 →“文件”→ Montezuma，"
          "把游戏文件拖进去。\n"
          "• Windows：打开 iTunes → 设备 →“文件共享”→ Montezuma，把游戏文件复制进去。\n\n"
-         "拷贝完成后回到这里，点“重新检查”即可开始游戏。";
+         "拷贝完成后回到这里，点“重新检查”即可开始游戏。"];
     body.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIButton *filesBtn = [self buttonWithTitle:@"打开“文件”App"
@@ -191,32 +197,69 @@ static void mz_ios_show_import_guide_main(void)
         }
     }
 
+    if (scene == nil) {
+        /* The scene may still be connecting when SDL_main is forwarded;
+         * give UIKit a moment before falling back to a frameless window. */
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+        while (scene == nil && [deadline timeIntervalSinceNow] > 0) {
+            @autoreleasepool {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            }
+            if (@available(iOS 13.0, *)) {
+                for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+                    if ([s isKindOfClass:[UIWindowScene class]]) {
+                        scene = (UIWindowScene *)s;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    fprintf(stderr, "[stage] import guide window scene=%s\n", scene != nil ? "yes" : "no");
+
     mz_guide_done = NO;
     mz_guide_retry = 0;
 
-    if (scene != nil) {
-        window = [[UIWindow alloc] initWithWindowScene:scene];
-    } else {
-        window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    }
-    vc = [[MZImportGuideController alloc] init];
-    window.rootViewController = vc;
-    window.windowLevel = UIWindowLevelAlert + 1.0;
-    window.backgroundColor = [UIColor blackColor];
-    [window makeKeyAndVisible];
-
-    while (!mz_guide_done) {
-        @autoreleasepool {
-            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                                     beforeDate:[NSDate distantFuture]];
+    @try {
+        if (scene != nil) {
+            window = [[UIWindow alloc] initWithWindowScene:scene];
+        } else {
+            /* Without a connected scene -initWithFrame: alone is not a valid
+             * key window on iOS 13+; never let an exception take down the
+             * process before the user sees the import instructions. */
+            window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
         }
+        vc = [[MZImportGuideController alloc] init];
+        window.rootViewController = vc;
+        window.windowLevel = UIWindowLevelAlert + 1.0;
+        window.backgroundColor = [UIColor blackColor];
+        [window makeKeyAndVisible];
+        fprintf(stderr, "[stage] import guide visible\n");
+
+        while (!mz_guide_done) {
+            @autoreleasepool {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                         beforeDate:[NSDate distantFuture]];
+            }
+        }
+        window.hidden = YES;
+        fprintf(stderr, "[stage] import guide closed (retry=%d)\n", mz_guide_retry);
     }
-    window.hidden = YES;
+    @catch (NSException *e) {
+        fprintf(stderr, "[stage] import guide UIKit exception: %s | %s\n",
+                [[e name] UTF8String], [[e reason] UTF8String]);
+        fflush(stderr);
+        mz_guide_done = YES;
+        mz_guide_retry = 0;
+    }
 }
 
-int mz_ios_show_import_guide(const char *documents_path)
+int mz_ios_show_import_guide(const char *documents_path, const char *reason)
 {
     (void)documents_path;
+    mz_ios_guide_reason = reason && *reason ? [[NSString alloc] initWithUTF8String:reason] : @"";
+    fprintf(stderr, "[stage] import guide requested: %s\n", reason ? reason : "(no reason)");
     if ([NSThread isMainThread]) {
         mz_ios_show_import_guide_main();
     } else {

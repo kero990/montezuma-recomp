@@ -381,7 +381,27 @@ const char *mz_platform_game_exe(const char *arg) {
 
 /* platform/ios/mz_ios_ui.m (Objective-C, compiled into the app bundle). */
 void mz_ios_log_init(void);
-int mz_ios_show_import_guide(const char *documents_path);
+int mz_ios_show_import_guide(const char *documents_path, const char *reason);
+
+/* An EXE on its own is not a usable import: the lifted game immediately opens
+ * Data/... and Music/..., and a missing tree used to crash before the user
+ * could see any diagnostic. Return a short reason for the import screen. */
+static const char *incomplete_game_data(const char *exe) {
+    char dir[1200], p[1300];
+    size_t n = strlen(exe);
+    const char *slash;
+    if (!exe || !*exe) return "no executable";
+    if (n >= sizeof dir) return "path too long";
+    memcpy(dir, exe, n + 1);
+    slash = strrchr(dir, '/');
+    if (slash) *slash = 0;
+    else strcpy(dir, ".");
+    if (snprintf(p, sizeof p, "%s/Data", dir) < (int)sizeof p && access(p, F_OK) != 0)
+        return "Data/ folder is missing";
+    if (snprintf(p, sizeof p, "%s/Music", dir) < (int)sizeof p && access(p, F_OK) != 0)
+        return "Music/ folder is missing";
+    return NULL;
+}
 
 void mz_platform_log_init(void) {
     mz_ios_log_init();
@@ -443,7 +463,11 @@ const char *mz_platform_game_exe(const char *arg) {
 
     /* 1. imported by the user: Documents/, Documents/game/ or Documents/<dir>/
      *    (all visible in the Files app, see Info.plist) */
-    if (find_exe_in(docs, exe, sizeof exe)) return exe;
+    if (find_exe_in(docs, exe, sizeof exe)) {
+        const char *why = incomplete_game_data(exe);
+        if (!why) return exe;
+        fprintf(stderr, "[platform] incomplete import: %s (%s)\n", why, exe);
+    }
 
     /* 2. developer fallback: game data bundled in the app (never in release) */
     {
@@ -454,7 +478,8 @@ const char *mz_platform_game_exe(const char *arg) {
                 snprintf(dst, sizeof dst, "%s/game", docs) < (int)sizeof dst &&
                 access(src, F_OK) == 0) {
                 if (mkdir_p(dst) == 0 && copy_tree(src, dst) == 0 &&
-                    find_exe_in(dst, exe, sizeof exe)) {
+                    find_exe_in(dst, exe, sizeof exe) &&
+                    !incomplete_game_data(exe)) {
                     SDL_free((void *)base);
                     return exe;
                 }
@@ -468,10 +493,15 @@ const char *mz_platform_game_exe(const char *arg) {
      *    platform/ios/mz_ios_ui.m).  The alert is attached to the same
      *    UIWindowScene as the app: SDL's message box predates UIScene. */
     for (;;) {
-        fprintf(stderr, "[platform] no game data in %s\n", docs);
+        const char *why = "no game data in Documents";
+        fprintf(stderr, "[platform] %s (%s)\n", why, docs);
         fflush(stderr);
-        if (!mz_ios_show_import_guide(docs)) return NULL;
-        if (find_exe_in(docs, exe, sizeof exe)) return exe;
+        if (!mz_ios_show_import_guide(docs, why)) return NULL;
+        if (find_exe_in(docs, exe, sizeof exe)) {
+            const char *bad = incomplete_game_data(exe);
+            if (!bad) return exe;
+            fprintf(stderr, "[platform] still incomplete: %s (%s)\n", bad, exe);
+        }
     }
 }
 
