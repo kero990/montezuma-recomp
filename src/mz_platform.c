@@ -388,9 +388,10 @@ int mz_ios_show_import_guide(const char *documents_path, const char *reason);
  * could see any diagnostic. Return a short reason for the import screen. */
 static const char *incomplete_game_data(const char *exe) {
     char dir[1200], p[1300];
-    size_t n = strlen(exe);
-    const char *slash;
+    char *slash;
+    size_t n;
     if (!exe || !*exe) return "no executable";
+    n = strlen(exe);
     if (n >= sizeof dir) return "path too long";
     memcpy(dir, exe, n + 1);
     slash = strrchr(dir, '/');
