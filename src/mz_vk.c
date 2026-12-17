@@ -1358,6 +1358,20 @@ static mz_vk_tex_t *tex_get(mz_vk_ctx_t *c, uint64_t key, uint32_t w, uint32_t h
             *err = "texture cache exhausted in one frame";
             return NULL;
         }
+        /* A cached descriptor set still points at the image view of the
+         * evicted texture.  Destroying the view frees the driver object; the
+         * VkImageView handle of the *new* texture can land on the same address
+         * and then match that stale cache entry, leaving the set referencing a
+         * freed image (lavapipe JIT reads garbage and crashes).  Drop every
+         * cached set for this view before destroying it. */
+        {
+            uint32_t j, k = 0;
+            for (j = 0; j < c->ds_cache_count; ++j) {
+                if (c->ds_cache[j].v == c->tex[victim].view) continue;
+                c->ds_cache[k++] = c->ds_cache[j];
+            }
+            c->ds_cache_count = k;
+        }
         tex_entry_destroy(c, &c->tex[victim]);
         c->ds_dirty = 1;        /* cached sets may reference the dead view */
         slot = victim;
@@ -1969,7 +1983,17 @@ static int sc_create(mz_vk_ctx_t *c, uint32_t req_w, uint32_t req_h,
             sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     }
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform = caps.currentTransform;
+    /* We do not pre-rotate: the frame is rendered upright in the surface's
+     * current-orientation space (currentExtent), so the presentation engine
+     * must apply currentTransform itself.  On Android a landscape-only app on
+     * a portrait-natural phone reports currentTransform = ROTATE_90/270; if
+     * we echoed that back as preTransform the compositor would assume the
+     * content is already rotated and show the image sideways (and its
+     * geometry is then interpreted in the rotated space).  IDENTITY is the
+     * "no pre-rotation" contract and is supported on every backend (Android
+     * docs: leave preTransform mismatching currentTransform so the compositor
+     * rotates). */
+    sci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
         sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     else if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)

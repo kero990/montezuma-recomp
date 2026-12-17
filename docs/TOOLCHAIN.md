@@ -147,9 +147,14 @@ src/d3d8_render.c 注册表（mz_render_submit/frame/present；未注册后端 =
   运行期不再依赖 glslang。外置 `MONTEZUMA_VK_CACHE` 优先于内置。
 - **Vulkan 渲染器**（`mz_vk.c`）：Vulkan 1.0 基线；整帧**一次命令提交、一个 render pass**；
   per-frame UBO/VBO/stage arena；4 个 dynamic UBO 偏移 + `(sampler,view,ubo)` 缓存 descriptor set；
-  64 槽 GPU 纹理缓存（按 `key,w,h`，同帧只传一次，LRU 驱逐）；`mz_vk_draw_t.vs_key/ps_key` 预计算；
+  64 槽 GPU 纹理缓存（按 `key,w,h`，同帧只传一次，LRU 驱逐）；驱逐时先删掉
+  `ds_cache` 里引用该 `VkImageView` 的条目（新 view 可能复用同一句柄地址，否则会命中
+  指向已销毁图像的 descriptor set，软件 Vulkan 的 JIT 采样直接段错误）；CPU 侧转换缓存
+  32 槽（游戏一帧用 20+ 张纹理，12 槽会每帧重建 key 并反复上传）；`mz_vk_draw_t.vs_key/ps_key` 预计算；
   present 走 `VK_KHR_surface`+`VK_KHR_swapchain`（Android 用 `VK_KHR_android_surface`，iOS 用
-  `VK_EXT_metal_surface`）。**present 等比 letterbox**：`sc_picture_rect()` 把 `frame_w×frame_h`
+  `VK_EXT_metal_surface`）。**不做预旋转**：`preTransform = IDENTITY`、extent 取
+  `currentExtent`，内容按当前方向绘制、由合成器旋转（Android 上固定横屏时 `currentTransform`
+  是 ROTATE_90/270，照抄进 `preTransform` 又没预旋转内容，画面会横倒/细长）。**present 等比 letterbox**：`sc_picture_rect()` 把 `frame_w×frame_h`
   按宽高比 fit 进 swapchain extent，先 `vkCmdClearColorImage` 清黑再按图片矩形 blit（与 swapchain
   比例一致时不走清黑）；`mz_vk_present_picture()` 把图片矩形 + 表面像素尺寸回传给 `screen.c`，
   `to_game()` 用**表面像素尺寸**换算窗口点、再用图片矩形换算游戏像素（不依赖 swapchain 与
@@ -181,6 +186,7 @@ src/d3d8_render.c 注册表（mz_render_submit/frame/present；未注册后端 =
 | `HLE_BOOT_PERMISSIVE=1` | 未实现导入→自报名字 stub（默认开） |
 | `MONTEZUMA_RENDER_BACKEND=cpu\|vk\|vkprobe`、`MONTEZUMA_GL=1\|2` | 选渲染后端 |
 | `MONTEZUMA_PERF=1`（`_EVERY=N`）、`MONTEZUMA_VK_STATS=1` | 分阶段帧耗时/提交数；Vulkan 命中率与逐 draw 耗时（sh/tex/pack/vkdraw） |
+| `MZ_VK_DRAWLOG=1` | 逐个三角形打印 fvf/stride/纹理尺寸与 key/程序 key（定位某个绘制引发的崩溃，日志很大） |
 | `MONTEZUMA_DUMP=frames.ppm`（`_AT=N`）、`MONTEZUMA_RECTTRACE` | 无显示器时导出第 N 帧 / 记录绘制矩形 |
 | `MONTEZUMA_TEXTRACK=1`、`BASS_TRACE=1` / `BASS_DUMP=out.wav` | 纹理 revision 统计；音频日志/导出混音 |
 | `NATIVE32_TRACE_EH=1`、`HLE_EXCDUMP=1` | guest C++ EH 命中与恢复；未处理异常信息 |

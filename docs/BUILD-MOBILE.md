@@ -123,7 +123,9 @@ SDLActivity (Java, org.libsdl.app)
 1 秒限频，兜底 Android 16+ 大屏忽略方向与 OEM 竖屏兼容模式）。即使系统最终仍给竖屏，
 画面也会按 1024×768 **等比居中 letterbox**（黑边），不会拉伸变形。
 触摸映射：`to_game()` 用表面像素尺寸（swapchain extent）+ 图片矩形换算，letterbox/竖屏下
-点击位置与画面一致。
+点击位置与画面一致。Vulkan swapchain 不做预旋转：`preTransform=IDENTITY`、extent 取
+`currentExtent`，画面按当前方向绘制由合成器旋转（横屏 + 竖屏原生面板时 `currentTransform`
+为 ROTATE_90/270，不能照抄成 `preTransform`，否则画面会横倒并被压成细条）。
 
 ### WSL1 上踩过的坑（脚本/文档已规避）
 

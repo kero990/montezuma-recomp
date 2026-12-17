@@ -69,7 +69,7 @@ cmake -S "$ROOT" -B "$BUILD" -G "Unix Makefiles" \
     -DCMAKE_BUILD_TYPE=Release \
     -DMONTEZUMA_SDL2_DIR="$SDL_DIR" \
     -DMONTEZUMA_VK=ON \
-    -DMONTEZUMA_VERSION="${MONTEZUMA_VERSION:-0.1.3-pre.4}" \
+    -DMONTEZUMA_VERSION="${MONTEZUMA_VERSION:-0.1.3-pre.5}" \
     -DMONTEZUMA_GEN_DIR="$ROOT/src/game/recomp/gen"
 cmake --build "$BUILD" -j"$JOBS"
 

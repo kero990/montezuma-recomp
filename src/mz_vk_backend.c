@@ -54,6 +54,7 @@ typedef struct {
 typedef struct {
     int mode;
     int stats_on;
+    uint32_t dbg_frame;
 
     /* probe mode */
     char dir[512];
@@ -84,7 +85,7 @@ typedef struct {
         uint64_t key;
         uint64_t used;
         uint64_t used_frame;
-    } tex_cache[12];
+    } tex_cache[32];
     uint32_t tex_cache_count;
     uint64_t tex_tick, tex_frame, texkey_next;
     /* Last generated shader programs: consecutive triangles nearly always
@@ -111,6 +112,17 @@ typedef struct {
 } vk_be_t;
 
 static vk_be_t g;
+
+#ifdef MZ_WITH_VK
+/* Opt-in per-draw log (MZ_VK_DRAWLOG=1): state, texture size/key and program
+ * key of every triangle handed to the Vulkan backend.  Diagnostics only; the
+ * flag is latched once so the hot path pays one branch. */
+static int drawlog_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("MZ_VK_DRAWLOG") != NULL;
+    return on;
+}
+#endif
 
 #ifdef MZ_WITH_VK
 /* Built-in SPIR-V cache (src/mz_vk_embed.c, generated from vk_shaders.bin by
@@ -846,6 +858,13 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
             pipe.src_blend = blend_factor(cmd->st.srcblend);
             pipe.dst_blend = blend_factor(cmd->st.dstblend);
         }
+        if (drawlog_on()) {
+            static unsigned long dbg_n;
+            fprintf(stderr, "[draw] %lu f=%u fvf=%08x stride=%u tex=%ux%u tk=%016llx prog=%016llx blend=%d\n",
+                    dbg_n++, g.dbg_frame, (unsigned)cmd->st.fvf, stride,
+                    tw, th, (unsigned long long)tkey, (unsigned long long)key,
+                    cmd->st.alphablend ? 1 : 0);
+        }
         memset(&d, 0, sizeof d);
         d.width = g.frame_w; d.height = g.frame_h;
         d.vs_spv = ent->vs; d.vs_spv_len = ent->vs_len;
@@ -886,6 +905,7 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
 
 static void vk_frame(void *ctx, uint32_t frame_no) {
     (void)ctx;
+    g.dbg_frame = frame_no;
     ++g.tex_frame;             /* textures used before this point are evictable */
 #ifdef MZ_WITH_VK
     if (g.mode == MODE_GPU && g.frame_active)

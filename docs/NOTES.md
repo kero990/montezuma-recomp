@@ -120,6 +120,7 @@ un4seen 确实有 Linux 版 BASS（`libbass.so`），但对这个移植没有帮
 | `HLE_PRESENTTRACE` | 每秒帧数、最长停顿 |
 | `MONTEZUMA_PERF` / `MONTEZUMA_PERF_EVERY` | 分阶段帧耗时与每帧 GPU 提交数（性能基线） |
 | `MONTEZUMA_VK_STATS` | Vulkan 后端的 shader/纹理缓存命中计数 |
+| `MZ_VK_DRAWLOG=1` | 每个三角形的 fvf/stride/纹理尺寸与 key/程序 key（定位崩溃绘制；输出很大） |
 | `NATIVE32_TRACE_EH=1` | guest C++ 异常：`RaiseException(0xE06D7363)` 的抛出类型、命中的 catch 帧/funclet、是否恢复成功 |
 | `HLE_EXCDUMP=1` | 未处理的 guest 异常：打印 ExceptionInformation（magic / 对象 / ThrowInfo） |
 | `HLE_BOOT_PERMISSIVE=1` | 未实现导入变自报名字 stub（默认开） |
