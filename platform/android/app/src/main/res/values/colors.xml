@@ -3,6 +3,8 @@
     <color name="colorPrimary">#3F51B5</color>
     <color name="colorPrimaryDark">#303F9F</color>
     <color name="colorAccent">#FF4081</color>
-    <!-- Adaptive launcher icon background: the border colour of the game icon -->
-    <color name="ic_launcher_background">#8C0F1B</color>
+    <!-- Adaptive launcher icon background: transparent, matching the original
+         PC icon (the red octagonal gem fills the sprite; its corners are see-
+         through). A solid colour here put a red square behind the octagon. -->
+    <color name="ic_launcher_background">#00000000</color>
 </resources>

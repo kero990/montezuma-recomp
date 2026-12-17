@@ -968,6 +968,20 @@ static void confine_update(void) {
 #ifdef __EMSCRIPTEN__
 #include <emscripten/threading.h>
 #endif
+#if defined(__ANDROID__) || defined(MZ_IOS)
+/* A touch screen has no pointer to hover with. Once the finger lifts (and the
+ * click has had time to be consumed), the game's cursor is parked outside the
+ * picture so the control that was pressed does not keep a hover highlight;
+ * desktop builds keep the mouse's real hover. */
+static uint32_t g_touch_up_ms;
+static int g_touch_park;
+static void touch_hover_update(void) {
+    if (!g_touch_park) return;
+    if (hle_ticks_ms() - g_touch_up_ms < 150) return;
+    g_touch_park = 0;
+    hle_input_park();
+}
+#endif
 int g_input_trace;                                         /* a host's --inputtrace */
 void hle_screen_pump(void) {
 #ifdef __EMSCRIPTEN__
@@ -1059,6 +1073,9 @@ void hle_screen_pump(void) {
                        : e.button.button == SDL_BUTTON_MIDDLE ? (down ? WM_MBUTTONDOWN : WM_MBUTTONUP)
                        : (down ? WM_LBUTTONDOWN : WM_LBUTTONUP);
             hle_input_mouse(m, gx, gy);
+#if defined(__ANDROID__) || defined(MZ_IOS)
+            if (!down) { g_touch_park = 1; g_touch_up_ms = hle_ticks_ms(); }
+#endif
             break;
         }
         case SDL_MOUSEWHEEL: {                           /* a notch is 120, as Windows counts it */
@@ -1073,6 +1090,9 @@ void hle_screen_pump(void) {
         default: break;
         }
     }
+#if defined(__ANDROID__) || defined(MZ_IOS)
+    touch_hover_update();
+#endif
     if (hle_screen_poll_hook) hle_screen_poll_hook();
     present(0);
     confine_update();

@@ -1780,7 +1780,15 @@ static int submit_wait(mz_vk_ctx_t *c, char *err, size_t errlen) {
         snprintf(err, errlen, "vkQueueSubmit failed (%d)", (int)vr);
         return -1;
     }
-    vr = c->a.vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 1000000000ULL);
+    /* Retry on VK_TIMEOUT: giving up while the submission is still in flight
+     * would let the caller reset this command buffer / release the frame's
+     * transient objects underneath the driver (corrupts llvmpipe's descriptor
+     * state and crashes).  Slow software renderers (qemu-emulated arm64,
+     * heavily loaded CPU fallbacks) can easily exceed the 1 s slice.  A dead
+     * GPU reports VK_ERROR_DEVICE_LOST rather than timing out forever. */
+    do {
+        vr = c->a.vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 1000000000ULL);
+    } while (vr == VK_TIMEOUT);
     if (vr != VK_SUCCESS) {
         snprintf(err, errlen, "vkWaitForFences failed (%d)", (int)vr);
         return -1;
@@ -2172,9 +2180,15 @@ static int frame_present_inner(char *err, size_t errlen) {
         snprintf(err, errlen, "swapchain index out of range");
         return -1;
     }
-    if (a->vkWaitForFences(c->dev, 1, &c->sc_fence, VK_TRUE, 1000000000ULL) != VK_SUCCESS) {
-        snprintf(err, errlen, "acquire fence timeout");
-        return -1;
+    {
+        VkResult fr;
+        do {
+            fr = a->vkWaitForFences(c->dev, 1, &c->sc_fence, VK_TRUE, 1000000000ULL);
+        } while (fr == VK_TIMEOUT);
+        if (fr != VK_SUCCESS) {
+            snprintf(err, errlen, "acquire fence failed (%d)", (int)fr);
+            return -1;
+        }
     }
 
     dump = getenv("MZ_VK_PRESENT_DUMP");

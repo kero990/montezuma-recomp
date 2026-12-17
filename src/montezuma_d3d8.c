@@ -936,6 +936,30 @@ static int xform_vertex(d3d_dev_t *d, vtx_t *v) {
 
 /* perspective triangle rasteriser with texture + vertex colour. XYZ input is
  * transformed by the fixed-function pipeline first; XYZRHW input already is. */
+/* D3DBLEND factor per channel; s/d are source/destination RGBA in 0..1.
+ * Values are D3DBLEND (D3D8): 1 ZERO, 2 ONE, 3 SRCCOLOR, 4 INVSRCCOLOR,
+ * 5 SRCALPHA, 6 INVSRCALPHA, 7 DESTALPHA, 8 INVDESTALPHA, 9 DESTCOLOR,
+ * 10 INVDESTCOLOR, 11 SRCALPHASAT. */
+static void blend_factors(uint32_t b, const float s[4], const float d[4], float f[4]) {
+    int c;
+    switch (b) {
+    case 1: f[0] = f[1] = f[2] = f[3] = 0.0f; break;                 /* ZERO */
+    case 3: for (c = 0; c < 4; c++) f[c] = s[c]; break;              /* SRCCOLOR */
+    case 4: for (c = 0; c < 4; c++) f[c] = 1.0f - s[c]; break;       /* INVSRCCOLOR */
+    case 5: f[0] = f[1] = f[2] = f[3] = s[3]; break;                 /* SRCALPHA */
+    case 6: f[0] = f[1] = f[2] = f[3] = 1.0f - s[3]; break;          /* INVSRCALPHA */
+    case 7: f[0] = f[1] = f[2] = f[3] = d[3]; break;                 /* DESTALPHA */
+    case 8: f[0] = f[1] = f[2] = f[3] = 1.0f - d[3]; break;          /* INVDESTALPHA */
+    case 9: for (c = 0; c < 4; c++) f[c] = d[c]; break;              /* DESTCOLOR */
+    case 10: for (c = 0; c < 4; c++) f[c] = 1.0f - d[c]; break;      /* INVDESTCOLOR */
+    case 11: {                                                       /* SRCALPHASAT */
+        float m = s[3] < 1.0f - d[3] ? s[3] : 1.0f - d[3];
+        f[0] = f[1] = f[2] = m; f[3] = 1.0f;
+        break;
+    }
+    default: f[0] = f[1] = f[2] = f[3] = 1.0f; break;                /* ONE */
+    }
+}
 /* D3D's alpha test: compare the pixel's alpha against ALPHAREF with ALPHAFUNC
  * and drop the pixel when the comparison fails. Only "< ref" was implemented
  * before, and it never ran because the state ids were wrong, so every cut-out
@@ -1197,33 +1221,23 @@ static void draw_tri_cpu(d3d_dev_t *d, vtx_t a, vtx_t b, vtx_t c, uint32_t tex) 
         float sr = (col>>16)&0xFF, sg = (col>>8)&0xFF, sb = col&0xFF;
         uint32_t *dstp = &fb[y * (g_fb_pitch/4) + x];
         if (d->alphablend) {
-            /* D3DBLEND: ZERO 1, ONE 2, SRCCOLOR 3, INVSRCCOLOR 4, SRCALPHA 5,
-             * INVSRCALPHA 6, DESTALPHA 7, INVDESTALPHA 8. */
-            uint32_t d32 = *dstp;   /* RGBA bytes in memory */
-            float dr2 = (d32>>16)&0xFF, dg2 = (d32>>8)&0xFF, db2 = d32&0xFF;
-            float da2 = (float)((d32>>24)&0xFF) / 255.0f;
-            float fs, fd;
-            switch (d->srcblend) {
-            case 1: fs = 0.0f; break;
-            case 3: fs = (sr+sg+sb) / (3.0f*255.0f); break;
-            case 4: fs = 1.0f - (sr+sg+sb) / (3.0f*255.0f); break;
-            case 5: fs = sa; break;
-            case 6: fs = 1.0f - sa; break;
-            case 7: fs = da2; break;
-            case 8: fs = 1.0f - da2; break;
-            default: fs = 1.0f; break;   /* ONE (also the D3D8 default) */
-            }
-            switch (d->dstblend) {
-            case 2: fd = 1.0f; break;
-            case 3: fd = (sr+sg+sb) / (3.0f*255.0f); break;
-            case 4: fd = 1.0f - (sr+sg+sb) / (3.0f*255.0f); break;
-            case 5: fd = sa; break;
-            case 6: fd = 1.0f - sa; break;
-            case 7: fd = da2; break;
-            case 8: fd = 1.0f - da2; break;
-            default: fd = 0.0f; break;   /* ZERO (D3D8 default) */
-            }
-            float orr = sr*fs + dr2*fd, og = sg*fs + dg2*fd, ob = sb*fs + db2*fd;
+            /* D3DBLEND (D3D8): ZERO 1, ONE 2, SRCCOLOR 3, INVSRCCOLOR 4,
+             * SRCALPHA 5, INVSRCALPHA 6, DESTALPHA 7, INVDESTALPHA 8,
+             * DESTCOLOR 9, INVDESTCOLOR 10, SRCALPHASAT 11. D3D blends each
+             * channel on its own: SRCCOLOR/DESTCOLOR are not a grey average,
+             * and SRCALPHASAT uses min(src.a, 1 - dst.a) on RGB with alpha 1.
+             * (The old grey average + missing 9/10/11 turned the gem glow on
+             * a hovered button cyan and left other highlights unblended.) */
+            uint32_t d32 = *dstp;   /* AARRGGBB in memory order */
+            float s4[4] = { sr / 255.0f, sg / 255.0f, sb / 255.0f, sa };
+            float d4[4] = { (float)((d32 >> 16) & 0xFF) / 255.0f, (float)((d32 >> 8) & 0xFF) / 255.0f,
+                            (float)(d32 & 0xFF) / 255.0f, (float)((d32 >> 24) & 0xFF) / 255.0f };
+            float fs[4], fd[4];
+            blend_factors(d->srcblend, s4, d4, fs);
+            blend_factors(d->dstblend, s4, d4, fd);
+            float orr = (s4[0] * fs[0] + d4[0] * fd[0]) * 255.0f;
+            float og  = (s4[1] * fs[1] + d4[1] * fd[1]) * 255.0f;
+            float ob  = (s4[2] * fs[2] + d4[2] * fd[2]) * 255.0f;
             if (orr > 255) orr = 255; if (og > 255) og = 255; if (ob > 255) ob = 255;
             col = ((uint32_t)orr<<16) | ((uint32_t)og<<8) | (uint32_t)ob;
         }
@@ -1459,16 +1473,18 @@ static void dv_BeginScene(void), dv_EndScene(void), dv_Clear(void);
 static void dev_CreateDevice(void) {
     /* (this, Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentParams, ppDevice) */
     uint32_t pp = A32(6), d = new_obj8(g_vt_Device8, K_DEVICE8, DEVOFF + sizeof(d3d_dev_t));
-    {   /* D3D defaults that are NOT zero. TEXTUREFACTOR is white in D3D, and a
-         * stage that selects it while we keep 0 draws solid black. */
-        d3d_dev_t *dv = devstate(d);
-        dv->texfactor = 0xFFFFFFFFu;
-        dv->alphafunc = D3DCMP_ALWAYS;
-        dv->zfunc = D3DCMP_LESSEQUAL;
-    }
     uint32_t st = state_of(d);
     d3d_dev_t *dv = (d3d_dev_t *)hle_ptr(st + DEVOFF);
     memset(dv, 0, sizeof(*dv));
+    {   /* D3D defaults that are NOT zero. TEXTUREFACTOR is white in D3D, and a
+         * stage that selects it while we keep 0 draws solid black. These were
+         * set before the memset above and so were lost. */
+        dv->texfactor = 0xFFFFFFFFu;
+        dv->alphafunc = D3DCMP_ALWAYS;
+        dv->zfunc = D3DCMP_LESSEQUAL;
+        dv->srcblend = 2;   /* D3DBLEND_ONE */
+        dv->dstblend = 1;   /* D3DBLEND_ZERO */
+    }
     dv->self = d; dv->fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
     mat_identity(dv->mw); mat_identity(dv->mv); mat_identity(dv->mp);
     dv->mvp_dirty = 1;

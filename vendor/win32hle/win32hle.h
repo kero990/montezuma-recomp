@@ -179,6 +179,7 @@ void     hle_set_screen_size(int w, int h);
 void     hle_input_mouse(uint32_t message, int screen_x, int screen_y);   /* WM_MOUSEMOVE, WM_LBUTTONDOWN, ... */
 void     hle_input_key(int down, uint32_t vk, uint32_t scan);
 void     hle_input_cursor(int screen_x, int screen_y);                    /* GetCursorPos, without a message */
+void     hle_input_park(void);                       /* off the picture, no hover: a touch screen's finger lifted */
 void     hle_input_key_state(uint32_t vk, int down);                      /* GetKeyState, without a message */
 void     hle_input_position(int *screen_x, int *screen_y);                /* where the cursor is */
 void     hle_input_motion(int dx, int dy);                                /* a relative mouse moved: the cursor stops at the screen's edge, the count does not */

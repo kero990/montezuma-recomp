@@ -849,6 +849,21 @@ void hle_input_key(int down, uint32_t vk, uint32_t scan) {
     if (hle_input_hook) hle_input_hook();
 }
 void hle_input_cursor(int sx, int sy) { g_cursor_x = sx, g_cursor_y = sy; }
+/* Park the game's cursor outside the picture. A touch screen has no pointer
+ * to hover with: after a finger lifts, the game must not keep the control it
+ * pressed highlighted, so its cursor is moved where no control is hit and told
+ * so with a WM_MOUSEMOVE carrying that off-picture client position. */
+void hle_input_park(void) {
+    g_cursor_x = -1000, g_cursor_y = -1000;
+    uint32_t t = hle_focus_window();
+    if (t) {
+        int ox = 0, oy = 0;
+        if (W(t)) origin(W(t), &ox, &oy);
+        int cx = g_cursor_x - ox, cy = g_cursor_y - oy;
+        q_push(t, WM_MOUSEMOVE, mk_state(), ((uint32_t)(cy & 0xFFFF) << 16) | (uint32_t)(cx & 0xFFFF));
+    }
+    if (hle_input_hook) hle_input_hook();
+}
 /* A mouse that reports movement, not a place (the host's relative mode):
  * all of it counts, and the cursor follows as far as the screen goes. */
 void hle_input_motion(int dx, int dy) {

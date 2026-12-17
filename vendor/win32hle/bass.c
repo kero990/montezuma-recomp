@@ -440,10 +440,15 @@ static void b_SamplePlay(void) {        /* (handle) */
     chan_start(by_handle(A32(0)), 0);
     RET(A32(0), 1);                     /* BASS answers with the handle */
 }
-static void b_SamplePlayEx(void) {      /* (handle, start, loop, max) */
+static void b_SamplePlayEx(void) {      /* (handle, start, loop, max, flags, ...) - 6 args in BASS 1.x */
     sample_t *s = by_handle(A32(0));
     chan_start(s, A32(2) != 0);
-    RET(1, 4);
+    /* BASS 1.x pushes six dwords (the game passes volume in the 5th): a
+     * stdcall callee pops all of them. Popping 4 left 8 bytes on the guest
+     * stack per call; sub_004FFDC0's epilogue then popped its saved
+     * edi/esi/ebx from shifted slots (ebx = the caller's edi = the card
+     * index), and the caller crashed on its next ebx deref. */
+    RET(1, 6);
 }
 static void b_StreamCreateFile(void) {  /* (mem, file, offset, length, flags) */
     uint32_t mem = A32(0), off = A32(2), len = A32(3);

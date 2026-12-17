@@ -159,6 +159,8 @@ src/d3d8_render.c 注册表（mz_render_submit/frame/present；未注册后端 =
   比例一致时不走清黑）；`mz_vk_present_picture()` 把图片矩形 + 表面像素尺寸回传给 `screen.c`，
   `to_game()` 用**表面像素尺寸**换算窗口点、再用图片矩形换算游戏像素（不依赖 swapchain 与
   SDL 窗口尺寸刚好相等，旋转/重建期间触摸也不偏）。CPU 路径 `present()` 同样按 `g_dst` 留黑边。
+  `vkWaitForFences` 1 秒超时后继续等待（`VK_TIMEOUT` 重试循环），绝不放弃仍在执行的提交去复位
+  命令缓冲/释放帧内瞬态对象（慢速软件渲染器、qemu 模拟的 arm64 等单帧可能超过 1 秒）。
   设备缺失或失败自动回退 CPU 光栅。桌面运行期 `dlopen(libvulkan.so.1)`，
   iOS 用 `MONTEZUMA_VK_LINKED=ON` + `libMoltenVK.a` 静态链接。
 - **呈现与输入**（`screen.c`）：`hle_screen_gl=2` 时以 `SDL_WINDOW_VULKAN` 开窗；Vulkan 直接呈现，
