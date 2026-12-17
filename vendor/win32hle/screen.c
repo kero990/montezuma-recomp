@@ -67,9 +67,15 @@ static SDL_Rect g_dst;                                   /* where the picture is
 int hle_screen_gl;
 SDL_Window *hle_screen_sdl_window(void) { return g_win; }
 static int g_src_w, g_src_h;                            /* the picture last shown: what the window maps to */
-void hle_screen_gl_picture(int src_w, int src_h, int x, int y, int w, int h) {
+static int g_surf_w, g_surf_h;                          /* pixel size of the surface g_dst is in; 0: drawable */
+void hle_screen_gl_picture_ex(int src_w, int src_h, int x, int y, int w, int h,
+                              int surf_w, int surf_h) {
     g_src_w = src_w, g_src_h = src_h;
     g_dst.x = x, g_dst.y = y, g_dst.w = w, g_dst.h = h;
+    g_surf_w = surf_w, g_surf_h = surf_h;
+}
+void hle_screen_gl_picture(int src_w, int src_h, int x, int y, int w, int h) {
+    hle_screen_gl_picture_ex(src_w, src_h, x, y, w, h, 0, 0);
 }
 static pthread_t g_video_thread;                         /* SDL's video calls stay on the thread that opened it */
 static SDL_Texture *g_pre, *g_small;                     /* sharp's integer prescale; the bars' blur */
@@ -205,11 +211,21 @@ static void to_game(int x, int y, int *gx, int *gy) {
         SDL_GetWindowSize(g_win, &ww, &wh);
         if (ww > 0 && wh > 0) x = x * pw / ww, y = y * ph / wh;
     }
-    else if (hle_screen_gl && g_win) {                  /* GL mode: the drawable counts pixels */
-        if (hle_screen_gl == 2) SDL_Vulkan_GetDrawableSize(g_win, &pw, &ph);
-        else SDL_GL_GetDrawableSize(g_win, &pw, &ph);
+    else if (hle_screen_gl && g_win) {                  /* GL/Vulkan mode: the drawable counts pixels */
+        if (g_surf_w > 0 && g_surf_h > 0) {
+            /* the host says which surface pixel space its picture rect is
+             * in (the Vulkan swapchain): map window points straight into it */
+            pw = g_surf_w; ph = g_surf_h;
+        } else if (hle_screen_gl == 2) {
+            SDL_Vulkan_GetDrawableSize(g_win, &pw, &ph);
+        } else {
+            SDL_GL_GetDrawableSize(g_win, &pw, &ph);
+        }
         SDL_GetWindowSize(g_win, &ww, &wh);
-        if (ww > 0 && wh > 0) x = x * pw / ww, y = y * ph / wh;
+        if (ww > 0 && wh > 0) {
+            x = (int)((long long)x * pw / ww);
+            y = (int)((long long)y * ph / wh);
+        }
     }
     if (g_dst.w <= 0 || g_dst.h <= 0) { *gx = x, *gy = y; return; }
     *gx = (int)((long long)(x - g_dst.x) * w / g_dst.w);
@@ -298,6 +314,7 @@ static void present(int flip) {
     if (!hle_dd_frame(&px, &w, &h, &pitch, &bpp, &pal, &seq) && !hle_gdi_window_frame(&px, &w, &h, &pitch, &bpp, &seq)) return;
     uint32_t now = hle_ticks_ms();
     g_src_w = w, g_src_h = h;
+    g_surf_w = g_surf_h = 0;                             /* the presenter's rect is in renderer pixels */
     if (!flip && seq == g_shown_seq && now - g_last_present < 250) return;
     if (!flip && now - g_last_present < 15) return;
     g_shown_seq = seq, g_last_present = now;

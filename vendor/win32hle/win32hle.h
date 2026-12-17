@@ -200,7 +200,15 @@ extern void (*hle_cursor_hook)(int x, int y);                          /* the gu
  * pixels), so the mouse maps onto the game's coordinates. */
 extern int hle_screen_gl;
 struct SDL_Window *hle_screen_sdl_window(void);
+/* Where the host's 3D layer shows its picture: src_w x src_h game pixels in
+ * the rectangle x,y,w,h of the window.  The rectangle is in the pixel space
+ * of the drawable (SDL_Vulkan_GetDrawableSize / SDL_GL_GetDrawableSize) unless
+ * hle_screen_gl_picture_ex names the surface's own pixel size (the Vulkan
+ * swapchain extent), in which case mouse coordinates are mapped through that
+ * size -- it can differ from the SDL drawable after a rotation/resize. */
 void hle_screen_gl_picture(int src_w, int src_h, int x, int y, int w, int h);
+void hle_screen_gl_picture_ex(int src_w, int src_h, int x, int y, int w, int h,
+                              int surf_w, int surf_h);
 /* A cursor from the guest's resources (LoadCursorA), 32x32 monochrome, rows top-down. */
 typedef struct { uint32_t handle; int hot_x, hot_y; uint8_t and_mask[128], xor_mask[128]; } hle_cursor_image_t;
 const hle_cursor_image_t *hle_cursor_image(uint32_t handle);   /* NULL: not one of those (show the system arrow) */

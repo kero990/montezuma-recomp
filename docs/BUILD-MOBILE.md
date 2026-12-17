@@ -115,8 +115,15 @@ SDLActivity (Java, org.libsdl.app)
   -> recomp_host_boot(exe)         与桌面同一套 HLE + Vulkan
 ```
 
-`AndroidManifest.xml`：`sensorLandscape`、全屏无标题栏主题、API 24+、无任何权限；
-`android:hardwareAccelerated="true"` 下 Vulkan 表面由 `SDL_Vulkan_CreateSurface` 创建。
+`AndroidManifest.xml`：`sensorLandscape`、`appCategory="game"`、`resizeableActivity="false"`、
+全屏无标题栏主题、API 24+、无任何权限；`android:hardwareAccelerated="true"` 下 Vulkan 表面由
+`SDL_Vulkan_CreateSurface` 创建。**强制横屏**由三层保证：Manifest 的 `sensorLandscape`、
+`screen.c` 的 `SDL_HINT_ORIENTATIONS`，以及 `SDLActivity.enforceGameOrientation()` 在 UI 线程
+请求 `SCREEN_ORIENTATION_SENSOR_LANDSCAPE`（`onCreate`/`onResume`/`onConfigurationChanged`，
+1 秒限频，兜底 Android 16+ 大屏忽略方向与 OEM 竖屏兼容模式）。即使系统最终仍给竖屏，
+画面也会按 1024×768 **等比居中 letterbox**（黑边），不会拉伸变形。
+触摸映射：`to_game()` 用表面像素尺寸（swapchain extent）+ 图片矩形换算，letterbox/竖屏下
+点击位置与画面一致。
 
 ### WSL1 上踩过的坑（脚本/文档已规避）
 
@@ -133,7 +140,9 @@ SDLActivity (Java, org.libsdl.app)
   默认开，合成事件的 `which == SDL_TOUCH_MOUSEID`），而 `hle_screen_pump()`
   （`vendor/win32hle/screen.c`）对 `SDL_MOUSEMOTION` / `SDL_MOUSEBUTTONDOWN/UP`
   不区分来源，经 `to_game()` 映射后就是 guest 的 `WM_MOUSEMOVE` / `WM_LBUTTONDOWN/UP`。
-  所以点选菜单、点击消除**理论上已可用**，但还没有在真机上验证过。
+  `to_game()` 按 **swapchain 表面像素尺寸 + 图片矩形** 映射（Vulkan 等比 letterbox 后由
+  `mz_vk_present_picture()` 回传），已在 Xvfb 竖屏 600×900、宽屏 1000×450、4:3 800×600 下
+  验证点击命中；尚待真机验证触控手感。
 - **待做/待验证**：
   - 真机验证触控手感与 `confine_update()` 的鼠标抓取（`SDL_SetRelativeMouseMode`）
     在 Android/iOS 上是否干扰点击回传；

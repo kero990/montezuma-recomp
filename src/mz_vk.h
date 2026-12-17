@@ -165,6 +165,9 @@ int mz_vk_frame_end(uint8_t *rgba_out, char *err, size_t errlen);
  *                             exercising the present path without a display.
  *   mz_vk_present_active()    1 once a swapchain exists.
  *   mz_vk_present_size()      current swapchain extent.
+ *   mz_vk_present_picture()   where the aspect-fitted frame sits inside the
+ *                             swapchain (x,y,w,h in extent pixels, plus the
+ *                             extent itself), for mouse/touch mapping.
  *   mz_vk_frame_present()     present the active frame (replaces frame_end). */
 void *mz_vk_instance(void);
 int   mz_vk_surface_set(void *vk_surface, uint32_t width, uint32_t height,
@@ -173,6 +176,8 @@ int   mz_vk_surface_headless(uint32_t width, uint32_t height,
                              char *err, size_t errlen);
 int   mz_vk_present_active(void);
 int   mz_vk_present_size(uint32_t *w, uint32_t *h);
+int   mz_vk_present_picture(int *x, int *y, int *w, int *h,
+                            uint32_t *surf_w, uint32_t *surf_h);
 int   mz_vk_frame_present(char *err, size_t errlen);
 
 /* Name of the device used by the last successful call ("?" before any). */

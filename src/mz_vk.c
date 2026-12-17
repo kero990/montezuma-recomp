@@ -115,6 +115,7 @@ extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance
     X(vkCmdCopyImageToBuffer) \
     X(vkCmdCopyBufferToImage) \
     X(vkCmdBlitImage) \
+    X(vkCmdClearColorImage) \
     X(vkCreateSampler) \
     X(vkDestroySampler) \
     X(vkGetPhysicalDeviceSurfaceSupportKHR) \
@@ -1843,6 +1844,47 @@ int mz_vk_present_size(uint32_t *w, uint32_t *h) {
     return 0;
 }
 
+/* Where the frame is shown inside the swapchain: fit frame_w x frame_h into
+ * the swapchain keeping its aspect ratio, centered (pillarbox/letterbox).
+ * Stretching a 4:3 game to a 20:9 phone or a portrait display distorts it
+ * badly; the bars stay black and the backend reports this rectangle as the
+ * picture so mouse/touch coordinates map exactly onto it. */
+static void sc_picture_rect(const mz_vk_ctx_t *c, int *dx, int *dy, int *dw, int *dh) {
+    uint32_t sw = c->sc_ext.width, sh = c->sc_ext.height, fw = c->frame_w, fh = c->frame_h;
+    uint32_t w = sw, h = sh;
+    if (fw && fh) {
+        if ((uint64_t)sw * fh <= (uint64_t)sh * fw) {
+            w = sw;
+            h = (uint32_t)((uint64_t)sw * fh / fw);
+        } else {
+            h = sh;
+            w = (uint32_t)((uint64_t)sh * fw / fh);
+        }
+    }
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    if (w > sw) w = sw;
+    if (h > sh) h = sh;
+    *dx = (int)((sw - w) / 2);
+    *dy = (int)((sh - h) / 2);
+    *dw = (int)w;
+    *dh = (int)h;
+}
+
+int mz_vk_present_picture(int *x, int *y, int *w, int *h,
+                          uint32_t *surf_w, uint32_t *surf_h) {
+    int dx, dy, dw, dh;
+    if (g_ctx.sc == VK_NULL_HANDLE) return -1;
+    sc_picture_rect(&g_ctx, &dx, &dy, &dw, &dh);
+    if (x) *x = dx;
+    if (y) *y = dy;
+    if (w) *w = dw;
+    if (h) *h = dh;
+    if (surf_w) *surf_w = g_ctx.sc_ext.width;
+    if (surf_h) *surf_h = g_ctx.sc_ext.height;
+    return 0;
+}
+
 /* (Re)create the swapchain for the current surface.  Format is chosen from
  * the surface's list preferring R8G8B8A8_UNORM (matches the frame target),
  * then B8G8R8A8_UNORM.  Present mode is FIFO (always supported in 1.0).
@@ -2155,8 +2197,43 @@ static int frame_present_inner(char *err, size_t errlen) {
     bl.srcOffsets[1].z = 1;
     bl.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     bl.dstSubresource.layerCount = 1;
-    bl.dstOffsets[1].x = (int32_t)c->sc_ext.width;
-    bl.dstOffsets[1].y = (int32_t)c->sc_ext.height;
+    {
+        int dx, dy, dw, dh;
+        int bars;
+        sc_picture_rect(c, &dx, &dy, &dw, &dh);
+        bars = dx || dy || (uint32_t)dw != c->sc_ext.width || (uint32_t)dh != c->sc_ext.height;
+        if (bars && a->vkCmdClearColorImage) {
+            VkClearColorValue black;
+            VkImageSubresourceRange cr;
+            memset(&black, 0, sizeof black);
+            memset(&cr, 0, sizeof cr);
+            cr.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            cr.levelCount = 1;
+            cr.layerCount = 1;
+            a->vkCmdClearColorImage(c->cb, c->sc_imgs[idx],
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &cr);
+            /* clear -> blit: both are transfer writes, order them */
+            b.image = c->sc_imgs[idx];
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            a->vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                    0, NULL, 0, NULL, 1, &b);
+        }
+        if (bars && a->vkCmdClearColorImage) {
+            bl.dstOffsets[0].x = dx;
+            bl.dstOffsets[0].y = dy;
+            bl.dstOffsets[1].x = dx + dw;
+            bl.dstOffsets[1].y = dy + dh;
+        } else {
+            bl.dstOffsets[0].x = 0;
+            bl.dstOffsets[0].y = 0;
+            bl.dstOffsets[1].x = (int32_t)c->sc_ext.width;
+            bl.dstOffsets[1].y = (int32_t)c->sc_ext.height;
+        }
+    }
     bl.dstOffsets[1].z = 1;
     a->vkCmdBlitImage(c->cb, c->frame_tgt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                       c->sc_imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,

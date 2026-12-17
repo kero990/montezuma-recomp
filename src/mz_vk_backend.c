@@ -677,6 +677,20 @@ static void composite_frame(void) {
     }
 }
 
+/* The frame is aspect-fitted (letterboxed/pillarboxed) into the swapchain by
+ * mz_vk.c; the picture is no longer the whole window.  Tell win32hle exactly
+ * where it sits, in the swapchain's pixel space, so mouse/touch coordinates
+ * map onto the picture (and ignore the black bars) even when the window is
+ * smaller/larger than the swapchain or is in portrait. */
+static void update_picture_mapping(void) {
+    int x = 0, y = 0, w = 1, h = 1;
+    uint32_t sw = 0, sh = 0;
+    if (mz_vk_present_picture(&x, &y, &w, &h, &sw, &sh) != 0) return;
+    if (sw == 0 || sh == 0) return;
+    hle_screen_gl_picture_ex((int)g.frame_w, (int)g.frame_h,
+                             x, y, w, h, (int)sw, (int)sh);
+}
+
 /* Create the surface + swapchain on the first GPU frame.  Two sources:
  *   MONTEZUMA_VK_SURFACE=headless -> VK_EXT_headless_surface (no window; lets
  *        the swapchain/present path run under lavapipe in tests).
@@ -721,7 +735,7 @@ static void try_present(uint32_t w, uint32_t h) {
         if (sw && sh) {
             g.pres_w = sw;
             g.pres_h = sh;
-            hle_screen_gl_picture((int)w, (int)h, 0, 0, (int)sw, (int)sh);
+            update_picture_mapping();
         }
         fprintf(stderr, "[vk] present: window surface, swapchain %ux%u\n", sw, sh);
     }
@@ -880,17 +894,18 @@ static void vk_frame(void *ctx, uint32_t frame_no) {
         if (g.present_ok) {
             char err[256] = "";
             if (mz_vk_frame_present(err, sizeof err) == 0) {
-                uint32_t sw = 0, sh = 0;
                 ++g.presents;
-                /* the swapchain can be rebuilt after a resize; keep the
-                 * window-to-picture mouse mapping in step with it */
-                if (mz_vk_present_size(&sw, &sh) == 0 &&
-                    (sw != g.pres_w || sh != g.pres_h)) {
-                    g.pres_w = sw;
-                    g.pres_h = sh;
-                    hle_screen_gl_picture((int)g.frame_w, (int)g.frame_h,
-                                          0, 0, (int)sw, (int)sh);
+                /* the swapchain (and with it the picture rect) can change
+                 * after a rotation/resize: keep the window-to-picture mouse
+                 * mapping in step with every presented frame */
+                {
+                    uint32_t sw = 0, sh = 0;
+                    if (mz_vk_present_size(&sw, &sh) == 0) {
+                        g.pres_w = sw;
+                        g.pres_h = sh;
+                    }
                 }
+                update_picture_mapping();
             } else {
                 static int shown;
                 if (shown++ < 4)

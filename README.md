@@ -133,6 +133,7 @@ CMakeLists.txt            原生 x86_64/arm64 构建（无工具链文件）
 build_and_run.sh          依赖检查 → 配置 → 构建 → 冒烟测试
 NOTICE                    版权与第三方声明
 docs/
+  TOOLCHAIN.md            整条工具链与胶水层的使用说明（复用到同类游戏先看这篇）
   WHAT_IS_NOT_HERE.md     仓库边界：哪些东西要自备
   GAME_DATA.md            游戏文件放哪、检查什么
   RECOMPILED_CODE.md      生成代码的结构、校验、构建开关

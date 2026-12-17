@@ -23,6 +23,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Message;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
@@ -416,6 +417,13 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
         setWindowStyle(false);
 
+        // The port is landscape-only (the game is 1024x768).  Re-assert the
+        // request on the UI thread: a hint request from the SDL thread can be
+        // lost, and Android 16+/OEM compatibility modes ignore manifest
+        // orientation unless the app is categorised as a game (AndroidManifest
+        // android:appCategory="game") -- see enforceGameOrientation().
+        enforceGameOrientation();
+
         getWindow().getDecorView().setOnSystemUiVisibilityChangeListener(this);
 
         // Get filename from "Open with" of another application
@@ -476,6 +484,7 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         if (!mHasMultiWindow) {
             resumeNativeThread();
         }
+        enforceGameOrientation();
     }
 
     @Override
@@ -576,6 +585,9 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         if (mCurrentLocale == null || !mCurrentLocale.equals(newConfig.locale)) {
             mCurrentLocale = newConfig.locale;
             SDLActivity.onNativeLocaleChanged();
+        }
+        if (newConfig.orientation != Configuration.ORIENTATION_LANDSCAPE) {
+            enforceGameOrientation();
         }
     }
 
@@ -1023,7 +1035,42 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         }
 
         Log.v(TAG, "setOrientation() requestedOrientation=" + req + " width=" + w +" height="+ h +" resizable=" + resizable + " hint=" + hint);
-        mSingleton.setRequestedOrientation(req);
+        final int fReq = req;
+        mSingleton.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                mSingleton.setRequestedOrientation(fReq);
+            }
+        });
+    }
+
+    /**
+     * Montezuma port: this shell is landscape-only (the game is authored for
+     * 1024x768 and is unplayable stretched into a portrait fullscreen).  The
+     * manifest asks for sensorLandscape, but a large-screen / foldable / OEM
+     * compatibility mode can ignore that, and SDL's own request comes from the
+     * native thread.  Re-apply the request on the UI thread; throttled so a
+     * device that keeps refusing cannot spin in a request/restart loop.
+     */
+    private static long mLastOrientationRequest;
+
+    private void enforceGameOrientation() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (getRequestedOrientation() == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        && getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE) {
+                    return;
+                }
+                long now = SystemClock.uptimeMillis();
+                if (now - mLastOrientationRequest < 1000) {
+                    return;
+                }
+                mLastOrientationRequest = now;
+                Log.v(TAG, "enforceGameOrientation: requesting SENSOR_LANDSCAPE");
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            }
+        });
     }
 
     /**
