@@ -491,7 +491,7 @@ int mz_sg_fixed_programs(const mz_sg_layout_t *layout, const mz_sg_state_t *stat
     int premodulate = 0;
     for (uint32_t stage = 0; stage < 8; ++stage) {
         const uint32_t *tss = state->tss[stage];
-        if (tss[1] == 1) break;
+        if (tss[1] == 1 || tss[1] == 0) break;
         if (premodulate || needs_texture(tss,0) || needs_texture(tss,1)) {
             if (!state->sampler_tex[stage]) break;
             dcl(ps,&pn,5,stage,MZ_R_ADDR,stage);
@@ -510,7 +510,7 @@ int mz_sg_fixed_programs(const mz_sg_layout_t *layout, const mz_sg_state_t *stat
         emit(ps,&pn,MZ_OP_MOV,args,2);
         for (uint32_t channel = 0; channel < 2; ++channel) {
             uint32_t op = tss[channel ? 4 : 1];
-            if (op == 1) continue;
+            if (op == 1 || op == 0) continue;
             if (!argument(ps,&pn,tss[channel?5:2],4) ||
                 !argument(ps,&pn,tss[channel?6:3],5) ||
                 !argument(ps,&pn,tss[channel?27:26],6) ||

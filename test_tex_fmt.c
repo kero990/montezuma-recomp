@@ -35,6 +35,9 @@ static void test_bpp(void) {
     CHECK(mz_tex_fmt_bpp(MZ_FMT_A4R4G4B4) == 2, "bpp A4R4G4B4");
     CHECK(mz_tex_fmt_bpp(MZ_FMT_L8) == 1, "bpp L8");
     CHECK(mz_tex_fmt_bpp(MZ_FMT_A8) == 1, "bpp A8");
+    CHECK(MZ_FMT_A8 == 28, "A8 enum is 28");
+    CHECK(mz_tex_fmt_bpp(MZ_FMT_A8L8) == 2, "bpp A8L8");
+    CHECK(MZ_FMT_A8L8 == 51, "A8L8 enum is 51");
     CHECK(mz_tex_fmt_bpp(MZ_FMT_UNKNOWN) == 0, "bpp unknown");
     CHECK(mz_tex_fmt_bpp(999) == 0, "bpp bogus");
 }
@@ -100,6 +103,20 @@ static void test_l8_a8(void) {
     check_rgba("a8", dst, want_a, 16);
 }
 
+static void test_a8l8(void) {
+    /* A8L8: low byte luminance, high byte alpha. */
+    const uint8_t src[8] = { 0xFF,0x00, 0x40,0x80, 0x10,0xFF, 0x00,0x40 };
+    uint8_t dst[16] = {0};
+    const uint8_t want[16] = {
+        0xFF,0xFF,0xFF,0x00,
+        0x40,0x40,0x40,0x80,
+        0x10,0x10,0x10,0xFF,
+        0x00,0x00,0x00,0x40
+    };
+    CHECK(mz_tex_fmt_row(MZ_FMT_A8L8, src, dst, 4) == 1, "a8l8 rc");
+    check_rgba("a8l8", dst, want, 16);
+}
+
 static void test_surface(void) {
     /* 2x2 A8R8G8B8 with a pitch wider than w*4 (row padding). */
     const uint8_t src[20] = {
@@ -130,6 +147,7 @@ int main(void) {
     test_r8g8b8();
     test_rgb565();
     test_l8_a8();
+    test_a8l8();
     test_surface();
     test_errors();
     printf("test_tex_fmt: %d/%d passed, %d failed\n", total - fails, total, fails);

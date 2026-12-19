@@ -38,10 +38,11 @@ uint32_t mz_vtx_pack(uint8_t *dst, uint32_t fvf, const mz_draw_vertex_t *v) {
     {
         int ntex = (int)((fvf & MZ_FVF_TEXCOUNT_MASK) >> MZ_FVF_TEXCOUNT_SHIFT);
         if (ntex >= 1) { wf(p, v->u); wf(p + 4, v->v); p += 8; }
-        /* TEX2..TEX4: our decoded vertex only carries one UV pair; the
-         * shim's read_vertex() likewise only reads the first pair.  Zero-fill
-         * any additional pairs so stride stays correct. */
-        for (int t = 1; t < ntex; ++t) { memset(p, 0, 8); p += 8; }
+        if (ntex >= 2) { wf(p, v->u1); wf(p + 4, v->v1); p += 8; }
+        /* TEX3..TEX4: our decoded vertex carries two UV pairs (the two
+         * texture stages the shim evaluates); zero-fill the rest so stride
+         * stays correct. */
+        for (int t = 2; t < ntex; ++t) { memset(p, 0, 8); p += 8; }
     }
     return (uint32_t)(p - dst);
 }
@@ -62,6 +63,7 @@ void mz_vtx_unpack(const uint8_t *src, uint32_t fvf, mz_draw_vertex_t *out) {
     {
         int ntex = (int)((fvf & MZ_FVF_TEXCOUNT_MASK) >> MZ_FVF_TEXCOUNT_SHIFT);
         if (ntex >= 1) { out->u = rf(p); out->v = rf(p + 4); }
+        if (ntex >= 2) { out->u1 = rf(p + 8); out->v1 = rf(p + 12); }
     }
 }
 

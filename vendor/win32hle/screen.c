@@ -493,6 +493,7 @@ static void present(int flip) {
 int (*hle_screen_cursor_hook)(void);
 int (*hle_screen_key_hook)(int sdl_scancode, int down);
 void (*hle_screen_poll_hook)(void);
+void (*hle_screen_resumed_hook)(void);
 
 /* The window's title, for a host that shows what is playing (a mod). */
 void hle_screen_title(const char *title) { if (g_win) SDL_SetWindowTitle(g_win, title); }
@@ -1086,6 +1087,15 @@ void hle_screen_pump(void) {
         case SDL_WINDOWEVENT:
             if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) g_menu_depth = 0;   /* placed for the old size */
             if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_EXPOSED) g_shown_seq = ~0u;
+#if defined(__ANDROID__)
+            /* Back from the background: Android destroyed the native window
+             * while the activity was paused and SDL fetched a new
+             * ANativeWindow when the surface was recreated on resume.  A
+             * host's swapchain still bound to the old one can never present
+             * again (black screen until the app is killed). */
+            if (e.window.event == SDL_WINDOWEVENT_RESTORED && hle_screen_resumed_hook)
+                hle_screen_resumed_hook();
+#endif
             break;
         default: break;
         }

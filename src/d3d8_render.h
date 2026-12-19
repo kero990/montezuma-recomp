@@ -22,7 +22,8 @@
 typedef struct {
     float    x, y, z, rhw;
     uint32_t diffuse;
-    float    u, v;
+    float    u, v;      /* TEXCOORD0 (stage 0) */
+    float    u1, v1;    /* TEXCOORD1 (stage 1); zero when the FVF has one UV set */
     float    iw;
 } mz_draw_vertex_t;
 
@@ -30,6 +31,7 @@ typedef struct {
  * function texturing and blending without reading guest memory itself. */
 typedef struct {
     uint32_t texture;                 /* guest VA of the stage-0 texture, 0 = none */
+    uint32_t texture1;                /* guest VA of the stage-1 texture, 0 = none */
     uint32_t fvf;                     /* D3DFVF_* bits (SetVertexShader carries FVF here) */
     uint32_t texop[2], texarg1[2], texarg2[2];
     uint32_t alphaop[2], alphaarg1[2], alphaarg2[2];

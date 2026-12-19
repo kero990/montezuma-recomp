@@ -316,6 +316,7 @@ const char *hle_name(uint32_t va) {
 /* The shim VA last dispatched, so the unimplemented-import stub can name itself
  * (its fn is shared, so it learns which import it is from here). */
 static uint32_t g_last_import_va;
+uint32_t hle_last_import_va(void) { return g_last_import_va; }
 
 /* An import VA that is one of our synthetic shim VAs resolves to its shim,
  * entered through shim_entry: the lookup and the call are back to back on the

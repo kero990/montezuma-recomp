@@ -29,7 +29,7 @@ endif()
 # Until the port is playable end to end every release is a pre-release tag
 # (v0.1.3-pre.1, v0.1.3-pre.2, v0.1.3-pre.3, ...); CI marks those GitHub
 # releases as pre-releases. Override with -DMONTEZUMA_VERSION=... for a tag build.
-set(MONTEZUMA_VERSION "${PROJECT_VERSION}-pre.7" CACHE STRING
+set(MONTEZUMA_VERSION "${PROJECT_VERSION}-pre.8" CACHE STRING
     "Port version string (the git tag is v<MONTEZUMA_VERSION>)")
 
 set(CMAKE_C_STANDARD 17)
@@ -78,7 +78,12 @@ set(MONTEZUMA_MEM_BASE "0x100000000000ull" CACHE STRING "Guest 4GB mapping base"
 # Android arm64 kernels commonly run with a 39-bit user address space
 # (512 GiB), where 16 TiB cannot be mapped at all; let the host pick the base
 # there. Same behaviour, only every guest access reloads g_mem_base.
-if(ANDROID)
+# iOS refuses the fixed 16 TiB slot too: on device mmap() with that hint either
+# lands elsewhere (something already owns the range) or is outside the range the
+# kernel maps for an app, and startup aborts with "cannot reserve the guest's
+# 4 GB at 0x100000000000 (RECOMP_MEM_BASE): the range is in use". Pick the base
+# at run time there as well (the same path Android uses).
+if(ANDROID OR IOS)
     set(_mz_dyn_mem_default ON)
 else()
     set(_mz_dyn_mem_default OFF)

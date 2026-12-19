@@ -94,6 +94,18 @@ typedef struct {
      * the pixels change (the shim hashes the converted RGBA8 bytes). */
     uint64_t tex_key;
 
+    /* Second texture stage (stage 1, sampled with TEXCOORD1), e.g. the hover
+     * highlight's radial glow multiplied over the stage-0 mask.  NULL => a
+     * 1x1 white texture, which makes a stage-1 MODULATE a no-op.  The
+     * sampler1_* fields mirror sampler_filter/sampler_addr_u/v for stage 1. */
+    const uint8_t *tex1_rgba;
+    uint32_t tex1_w, tex1_h;
+    uint64_t tex1_key;
+    uint8_t sampler1_filter;
+    uint8_t sampler1_addr_u;
+    uint8_t sampler1_addr_v;
+    uint8_t sampler1_pad;
+
     /* Optional precomputed mz_sg_code_key() of vs_spv / ps_spv.  The pipeline
      * cache is keyed by these hashes; supplying them avoids hashing the
      * SPIR-V byte by byte on every triangle.  0 = compute from the bytes. */

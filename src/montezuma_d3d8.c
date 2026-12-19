@@ -52,7 +52,8 @@
 #define D3DFMT_A4R4G4B4     26
 #define D3DFMT_R8G8B8       20
 #define D3DFMT_L8           50
-#define D3DFMT_A8           51
+#define D3DFMT_A8           28
+#define D3DFMT_A8L8         51
 #define D3DFMT_D16          80
 
 #define D3DDEVTYPE_HAL      1
@@ -194,6 +195,10 @@ static int bpp_of(uint32_t fmt) {
     case D3DFMT_A4R4G4B4: return 2;
     case D3DFMT_R8G8B8: return 3;
     case D3DFMT_L8: case D3DFMT_A8: return 1;
+    /* D3DFMT_A8L8 (51) is 16-bit luminance+alpha, not the 8-bit D3DFMT_A8 (28):
+     * misreading it as one byte per pixel gave the lock chain its striped
+     * mask (see the lock-chain note in docs/NOTES.md). */
+    case D3DFMT_A8L8: return 2;
     default: return 4;
     }
 }
@@ -416,6 +421,21 @@ static void dump_surface_ppm(const char *path, uint32_t sst) {
         fwrite(row, 1, 3u * w, f);
     }
     fclose(f);
+    if (bpp >= 4) {
+        char ap[600];
+        FILE *fa;
+        snprintf(ap, sizeof ap, "%s.alpha.ppm", path);
+        fa = fopen(ap, "wb");
+        if (fa) {
+            fprintf(fa, "P5\n%u %u\n255\n", w, h);
+            for (uint32_t y = 0; y < h; y++) {
+                const uint8_t *s = px + (size_t)y * pitch;
+                for (uint32_t x = 0; x < w; x++) row[x] = s[4*x+3];
+                fwrite(row, 1, w, fa);
+            }
+            fclose(fa);
+        }
+    }
     fprintf(stderr, "[texdump] %s: %ux%u bpp=%u\n", path, w, h, bpp);
 }
 
@@ -767,9 +787,15 @@ static uint32_t sample_tex(uint32_t tex_obj, float u, float v, uint32_t diffuse,
     int xi = (int)(u * w), yi = (int)(v * h);
     if (xi < 0) xi = 0; if (xi >= (int)w) xi = (int)w - 1;
     if (yi < 0) yi = 0; if (yi >= (int)h) yi = (int)h - 1;
+    if (SURF_BPP(sst) == 2 && SURF_FMT(sst) == D3DFMT_A8L8) {
+        /* A8L8: little-endian 16-bit, low byte luminance, high byte alpha.
+         * Colour is the grey level, opacity the alpha byte. */
+        const uint8_t *s = px + (size_t)yi * pitch + (size_t)xi * 2;
+        return ((uint32_t)s[1] << 24) | ((uint32_t)s[0] * 0x010101u);
+    }
     uint32_t c;
     switch (SURF_BPP(sst)) {
-    case 2: c = ((uint16_t *)px)[yi * (pitch/2) + xi]; break; /* treated as RGB565 below */
+    case 2: c = ((uint16_t *)px)[yi * (pitch/2) + xi]; break; /* RGB565 below */
     case 1: c = px[yi * pitch + xi]; break;
     default: c = diffuse;
     }
@@ -820,6 +846,11 @@ static int tex_alpha_valid(uint32_t tex_obj, uint32_t sst) {
             const uint8_t *row = px + (size_t)y * pitch;
             for (uint32_t x = 0; x < w; x++) if (row[x*4+3]) nz++;
         }
+    } else if (bpp == 2 && SURF_FMT(sst) == D3DFMT_A8L8 && px) {
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *row = px + (size_t)y * pitch;
+            for (uint32_t x = 0; x < w; x++) if (row[x*2+1]) nz++;
+        }
     }
     if (g_ntalpha < 32) {
         g_talpha[g_ntalpha].tex = tex_obj;
@@ -837,7 +868,7 @@ static int tex_alpha_valid(uint32_t tex_obj, uint32_t sst) {
  * XYZRHW|TEX1 (no diffuse) and plain XYZRHW|DIFFUSE.
  * iw = 1/w after the perspective divide, kept so the rasteriser can interpolate
  * u,v and colour perspective-correctly; 1.0 for pre-transformed XYZRHW input. */
-typedef struct { float x,y,z,rhw; uint32_t diffuse; float u,v; float iw; } vtx_t;
+typedef struct { float x,y,z,rhw; uint32_t diffuse; float u,v; float u1,v1; float iw; } vtx_t;
 static vtx_t read_vertex(uint32_t base, int i, uint32_t stride, uint32_t fvf) {
     vtx_t o = {0}; o.diffuse = 0xFFFFFFFFu; o.iw = 1.0f;
     uint8_t *p = (uint8_t *)hle_ptr(base + (uint32_t)i * stride);
@@ -854,6 +885,7 @@ static vtx_t read_vertex(uint32_t base, int i, uint32_t stride, uint32_t fvf) {
     if (fvf & D3DFVF_SPECULAR) off += 4;
     int ntex = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
     if (ntex >= 1) { memcpy(&o.u,p+off,4); memcpy(&o.v,p+off+4,4); }
+    if (ntex >= 2) { memcpy(&o.u1,p+off+8,4); memcpy(&o.v1,p+off+12,4); }
     {   /* MONTEZUMA_VTXDUMP: raw bytes of every vertex that arrives with a
          * transparent diffuse, to check whether the colour really sits at the
          * offset D3D would put it at. */
@@ -1011,6 +1043,77 @@ static void dump_tex_ppm(uint32_t tex) {
         }
     fclose(f);
     fprintf(stderr, "[dumptex] %08X %ux%u pitch=%u -> %s\n", tex, w, h, pitch, name);
+}
+
+/* ---- D3D8 texture-stage evaluation (CPU raster) ----
+ * The game's hover highlight is a two-stage draw: stage 0 is the gem mask
+ * (D3DTOP_SELECTARG1, D3DTA_TEXTURE) and stage 1 multiplies a radial glow
+ * texture over it (D3DTOP_MODULATE, D3DTA_TEXTURE, D3DTA_CURRENT) while the
+ * alpha is left at stage 0's value. Sampling only stage 0 added the full
+ * mask at every cell covered by the glow quad -- the whole row lit up --
+ * instead of the single faint glow the original shows. These helpers
+ * evaluate the stage ops the guest actually asked for. */
+static void ta_fetch(uint32_t arg, const float cur[4], const float tex[4],
+                     const float dif[4], const float tf[4], float out[4]) {
+    const float *src;
+    switch (arg & 15u) {
+    case 0:  src = dif; break;   /* D3DTA_DIFFUSE */
+    case 1:  src = cur; break;   /* D3DTA_CURRENT */
+    case 2:  src = tex; break;   /* D3DTA_TEXTURE */
+    case 3:  src = tf;  break;   /* D3DTA_TFACTOR */
+    case 4:  src = dif; break;   /* D3DTA_SPECULAR: no separate input here */
+    case 5:  src = cur; break;   /* D3DTA_TEMP */
+    default: src = cur; break;
+    }
+    out[0] = src[0]; out[1] = src[1]; out[2] = src[2]; out[3] = src[3];
+    if (arg & 0x10u) { out[0] = 1.0f - out[0]; out[1] = 1.0f - out[1]; out[2] = 1.0f - out[2]; }
+    if (arg & 0x20u) out[3] = out[0];   /* D3DTA_ALPHAREPLICATE */
+}
+
+/* One channel of a D3DTOP_* operation; a/b are the already-selected args and
+ * ba is the alpha the BLEND* ops mix with. */
+static float ta_op(uint32_t op, float a, float b, float ba) {
+    switch (op) {
+    case 2: return a;                              /* SELECTARG1 */
+    case 3: return b;                              /* SELECTARG2 */
+    case 5: return a * b * 2.0f;                   /* MODULATE2X */
+    case 6: return a * b * 4.0f;                   /* MODULATE4X */
+    case 7: return a + b;                          /* ADD */
+    case 8: return a + b - 0.5f;                   /* ADDSIGNED */
+    case 9: return (a + b - 0.5f) * 2.0f;          /* ADDSIGNED2X */
+    case 10: return a - b;                         /* SUBTRACT */
+    case 11: return a + b - a * b;                 /* ADDSMOOTH */
+    case 12: case 13: case 14: case 16:            /* BLEND*ALPHA */
+        return a * ba + b * (1.0f - ba);
+    case 15: return a + b * (1.0f - ba);           /* BLENDTEXTUREALPHAPM */
+    case 17: return a;                             /* PREMODULATE */
+    default: return a * b;                         /* 4 MODULATE / unknown */
+    }
+}
+
+static float ta_clamp(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+/* Evaluate stage `s` over cur (D3D's CURRENT), in place. */
+static void stage_eval(const d3d_dev_t *d, int s, float cur[4],
+                       const float tex[4], const float dif[4], const float tf[4]) {
+    uint32_t cop = d->texop[s] ? d->texop[s] : (s == 0 ? 4u : 1u);
+    uint32_t aop = d->alphaop[s] ? d->alphaop[s] : (s == 0 ? 4u : 1u);
+    if (cop != 1u) {
+        float a1[4], a2[4];
+        ta_fetch(d->texarg1[s], cur, tex, dif, tf, a1);
+        ta_fetch(d->texarg2[s], cur, tex, dif, tf, a2);
+        float ba = cop == 12 ? dif[3] : cop == 13 ? tex[3] : cop == 14 ? tf[3] : cur[3];
+        cur[0] = ta_clamp(ta_op(cop, a1[0], a2[0], ba));
+        cur[1] = ta_clamp(ta_op(cop, a1[1], a2[1], ba));
+        cur[2] = ta_clamp(ta_op(cop, a1[2], a2[2], ba));
+    }
+    if (aop != 1u) {
+        float a1[4], a2[4];
+        ta_fetch(d->alphaarg1[s], cur, tex, dif, tf, a1);
+        ta_fetch(d->alphaarg2[s], cur, tex, dif, tf, a2);
+        float ba = aop == 12 ? dif[3] : aop == 13 ? tex[3] : aop == 14 ? tf[3] : cur[3];
+        cur[3] = ta_clamp(ta_op(aop, a1[3], a2[3], ba));
+    }
 }
 
 static void draw_tri_cpu(d3d_dev_t *d, vtx_t a, vtx_t b, vtx_t c, uint32_t tex) {
@@ -1172,42 +1275,62 @@ static void draw_tri_cpu(d3d_dev_t *d, vtx_t a, vtx_t b, vtx_t c, uint32_t tex) 
         if (iw <= 1e-9f) continue;
         float u = (w0*a.u*a.iw + w1*b.u*b.iw + w2*c.u*c.iw) / iw;
         float v = (w0*a.v*a.iw + w1*b.v*b.iw + w2*c.v*c.iw) / iw;
-        uint32_t col;
-        float tsa = 1.0f;   /* texture alpha, 1.0 when the texture has none */
-        if (g_flat) col = 0xFFFFFFFFu;
-        else if (hastex) {
-            col = sample_tex(tex, addr_coord(u, d->texaddu[0]), addr_coord(v, d->texaddrv[0]), 0, d->texlin[0]);
-            if (tsa_on)
-                tsa = (float)((col >> 24) & 0xFF) / 255.0f;
-            /* modulate by vertex colour if present (D3DCOLOR is AARRGGBB, and
-             * the sampled DWORD is B,G,R,A in memory, so the two packings line
-             * up channel for channel). */
-            if (d->fvf & D3DFVF_DIFFUSE) {
-                float mr = w0*((a.diffuse>>16)&0xFF) + w1*((b.diffuse>>16)&0xFF) + w2*((c.diffuse>>16)&0xFF);
-                float mg = w0*((a.diffuse>>8)&0xFF)  + w1*((b.diffuse>>8)&0xFF)  + w2*((c.diffuse>>8)&0xFF);
-                float mb = w0*(a.diffuse&0xFF)       + w1*(b.diffuse&0xFF)       + w2*(c.diffuse&0xFF);
-                uint32_t cr = (col>>16)&0xFF, cg = (col>>8)&0xFF, cb = col&0xFF;
-                col = ((uint32_t)(cr*mr/255.0f)<<16) | ((uint32_t)(cg*mg/255.0f)<<8)
-                    | (uint32_t)(cb*mb/255.0f);
-            }
-        } else {
-            /* Untextured: the colour is the interpolated vertex diffuse. This
-             * used to be a uint64 multiply of the packed DWORD by a float, which
-             * produced arbitrary bytes -- a full-screen untextured quad (the
-             * fade overlay) came out solid white and hid the whole scene. */
-            float dr = w0*((a.diffuse>>16)&0xFF) + w1*((b.diffuse>>16)&0xFF) + w2*((c.diffuse>>16)&0xFF);
-            float dg = w0*((a.diffuse>>8)&0xFF)  + w1*((b.diffuse>>8)&0xFF)  + w2*((c.diffuse>>8)&0xFF);
-            float db = w0*(a.diffuse&0xFF)       + w1*(b.diffuse&0xFF)       + w2*(c.diffuse&0xFF);
-            col = ((uint32_t)dr<<16) | ((uint32_t)dg<<8) | (uint32_t)db;
+        float u1 = (w0*a.u1*a.iw + w1*b.u1*b.iw + w2*c.u1*c.iw) / iw;
+        float v1 = (w0*a.v1*a.iw + w1*b.v1*b.iw + w2*c.v1*c.iw) / iw;
+        /* Interpolated vertex colour (D3DTA_DIFFUSE) and texture factor. */
+        float dif4[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        if (d->fvf & D3DFVF_DIFFUSE) {
+            dif4[0] = (w0*((a.diffuse>>16)&0xFF) + w1*((b.diffuse>>16)&0xFF) + w2*((c.diffuse>>16)&0xFF)) / 255.0f;
+            dif4[1] = (w0*((a.diffuse>>8)&0xFF)  + w1*((b.diffuse>>8)&0xFF)  + w2*((c.diffuse>>8)&0xFF)) / 255.0f;
+            dif4[2] = (w0*(a.diffuse&0xFF)       + w1*(b.diffuse&0xFF)       + w2*(c.diffuse&0xFF)) / 255.0f;
+            dif4[3] = (w0*((a.diffuse>>24)&0xFF) + w1*((b.diffuse>>24)&0xFF) + w2*((c.diffuse>>24)&0xFF)) / 255.0f;
         }
-        /* Source alpha: vertex alpha governs the overlays this game draws
-         * (fades, shadows, highlights); texture alpha is multiplied in as D3D's
-         * modulate stage would, so TGA cut-outs (glyph atlases, cursors) punch
-         * through instead of painting their transparent background black. */
-        float sa = 1.0f;
-        if (d->fvf & D3DFVF_DIFFUSE)
-            sa = (w0*((a.diffuse>>24)&0xFF) + w1*((b.diffuse>>24)&0xFF) + w2*((c.diffuse>>24)&0xFF)) / 255.0f;
-        sa *= tsa;
+        float tf4[4] = { ((d->texfactor>>16)&0xFF)/255.0f, ((d->texfactor>>8)&0xFF)/255.0f,
+                         (d->texfactor&0xFF)/255.0f, ((d->texfactor>>24)&0xFF)/255.0f };
+        /* D3D's CURRENT at stage 0 is the vertex colour. */
+        float cur[4] = { dif4[0], dif4[1], dif4[2], dif4[3] };
+        float tsa = 1.0f;   /* stage-0 texture alpha (for MONTEZUMA_ALPHAFROMTEX) */
+        uint32_t dbg_tex1 = 0; float dbg_g1 = -1.0f;
+        {
+            float tex0[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+            if (hastex) {
+                uint32_t c0 = sample_tex(tex, addr_coord(u, d->texaddu[0]), addr_coord(v, d->texaddrv[0]), 0, use_linear);
+                tex0[0] = ((c0 >> 16) & 0xFF) / 255.0f;
+                tex0[1] = ((c0 >> 8) & 0xFF) / 255.0f;
+                tex0[2] = (c0 & 0xFF) / 255.0f;
+                if (tsa_on) tsa = ((c0 >> 24) & 0xFF) / 255.0f;
+                tex0[3] = tsa;
+            }
+            stage_eval(d, 0, cur, tex0, dif4, tf4);
+            /* Stage 1: the hover highlight multiplies its radial glow texture
+             * over the stage-0 gem mask here (MODULATE(TEXTURE, CURRENT)).
+             * Sampling only stage 0 added the full mask at every cell covered
+             * by the glow quad, which washed out the whole row instead of the
+             * single soft glow the original shows. */
+            uint32_t tex1 = d->stage_tex[1];
+            int op1 = (int)(d->texop[1] ? d->texop[1] : 1u);
+            int aop1 = (int)(d->alphaop[1] ? d->alphaop[1] : 1u);
+            if (tex1 && (op1 != 1 || aop1 != 1) &&
+                ((d->fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT) >= 2) {
+                float texv[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                uint32_t s1 = state_of(MEM32(state_of(tex1) + 8));
+                uint32_t c1 = sample_tex(tex1, addr_coord(u1, d->texaddu[1]), addr_coord(v1, d->texaddrv[1]), 0, d->texlin[1]);
+                texv[0] = ((c1 >> 16) & 0xFF) / 255.0f;
+                texv[1] = ((c1 >> 8) & 0xFF) / 255.0f;
+                texv[2] = (c1 & 0xFF) / 255.0f;
+                texv[3] = tex_alpha_valid(tex1, s1) ? ((c1 >> 24) & 0xFF) / 255.0f : 1.0f;
+                dbg_tex1 = tex1; dbg_g1 = texv[0];
+                stage_eval(d, 1, cur, texv, dif4, tf4);
+            }
+        }
+        uint32_t col = ((uint32_t)(cur[0] * 255.0f + 0.5f) << 16)
+                     | ((uint32_t)(cur[1] * 255.0f + 0.5f) << 8)
+                     |  (uint32_t)(cur[2] * 255.0f + 0.5f);
+        if (g_flat) col = 0xFFFFFFFFu;
+        /* Source alpha comes out of the same stage chain (the default stage 0
+         * is MODULATE(TEXTURE, DIFFUSE), i.e. vertex alpha * texture alpha, so
+         * TGA cut-outs still punch through). */
+        float sa = cur[3];
         {   /* A/B: the totem sprites arrive with a black vertex alpha (0x00FFFF48)
              * yet have to be visible, which only works if the stage takes its
              * alpha from the texture alone. Switch the source to test that. */
@@ -1244,13 +1367,20 @@ static void draw_tri_cpu(d3d_dev_t *d, vtx_t a, vtx_t b, vtx_t c, uint32_t tex) 
         texstat(tex, col);
         if (armed && x == ppx && y == ppy) {
             fprintf(stderr, "[px] f=%u tex=%08X uv=(%.4f,%.4f) col=%08X sa=%.3f tsa_on=%d"
-                            " blend=%u/%u ab=%u at=%u ref=%u fvf=%08X\n",
+                            " blend=%u/%u ab=%u at=%u af=%u ref=%u fvf=%08X"
+                            " dif=%08X/%08X/%08X dev=%08X/%08X cur=%08X"
+                            " uv1=(%.4f,%.4f) tex1=%08X g1=%.3f\n",
                     g_rt_frame, tex, u, v, col, sa, tsa_on, d->srcblend, d->dstblend,
-                    d->alphablend, d->alphatest, d->alpharef, d->fvf);
+                    d->alphablend, d->alphatest, d->alphafunc, d->alpharef, d->fvf,
+                    a.diffuse, b.diffuse, c.diffuse, d->self, g_dev_obj, g_cur_func,
+                    u1, v1, dbg_tex1, dbg_g1);
             fprintf(stderr, "[pxstage] f=%u st0=%08X op=%u arg1=%08X arg2=%08X"
-                            " st1=%08X op1=%u a1=%08X a2=%08X\n",
+                            " aop=%u aarg1=%08X aarg2=%08X"
+                            " st1=%08X op1=%u a1=%08X a2=%08X aop1=%u\n",
                     g_rt_frame, d->stage_tex[0], d->texop[0], d->texarg1[0], d->texarg2[0],
-                    d->stage_tex[1], d->texop[1], d->texarg1[1], d->texarg2[1]);
+                    d->alphaop[0], d->alphaarg1[0], d->alphaarg2[0],
+                    d->stage_tex[1], d->texop[1], d->texarg1[1], d->texarg2[1],
+                    d->alphaop[1]);
         }
         if (armed && x == ppx && y == ppy && hastex) {
             /* Dump the bound surface descriptor and raw texels so a "why is
@@ -1260,13 +1390,19 @@ static void draw_tri_cpu(d3d_dev_t *d, vtx_t a, vtx_t b, vtx_t c, uint32_t tex) 
                  * buffer here means the pixels never arrived, not that the
                  * texture stage is misconfigured. */
                 static uint32_t dumped[16]; static int nd;
-                int seen = 0;
-                for (int i = 0; i < nd; i++) if (dumped[i] == tex) seen = 1;
-                if (!seen && nd < 16) {
-                    char pp[512];
-                    dumped[nd++] = tex;
-                    snprintf(pp, sizeof pp, "%s/probe_%08X.ppm", dump_dir(), tex);
-                    dump_surface_ppm(pp, sst2);
+                uint32_t dumps[2] = { tex, d->stage_tex[1] };
+                for (int di = 0; di < 2; di++) {
+                    uint32_t dt = dumps[di];
+                    if (!dt || (di == 1 && dt == tex)) continue;
+                    int seen = 0;
+                    for (int i = 0; i < nd; i++) if (dumped[i] == dt) seen = 1;
+                    if (!seen && nd < 16) {
+                        char pp[512];
+                        uint32_t ss = state_of(MEM32(state_of(dt) + 8));
+                        dumped[nd++] = dt;
+                        snprintf(pp, sizeof pp, "%s/probe_%08X.ppm", dump_dir(), dt);
+                        dump_surface_ppm(pp, ss);
+                    }
                 }
             }
             const uint32_t *tp = (const uint32_t *)hle_ptr(SURF_PX(sst2));
@@ -1331,6 +1467,7 @@ static void draw_tri(d3d_dev_t *d, vtx_t a, vtx_t b, vtx_t c, uint32_t tex) {
     memcpy(&cmd.v[1], &b, sizeof b);
     memcpy(&cmd.v[2], &c, sizeof c);
     cmd.st.texture   = tex;
+    cmd.st.texture1  = d->stage_tex[1];
     cmd.st.fvf       = d->fvf;
     for (int i = 0; i < 2; i++) {
         cmd.st.texop[i]    = d->texop[i];
@@ -1362,6 +1499,22 @@ static void draw_vertices(uint32_t obj, uint32_t type, uint32_t start, uint32_t 
     d3d_dev_t *d = devstate(obj);
     if (!stride) stride = fvf_stride(d->fvf);
     if (count == 0) { return; }
+    {   /* MONTEZUMA_STAGE1DUMP: raw vertex bytes of a two-stage draw. */
+        static int on = -1;
+        if (on < 0) on = getenv("MONTEZUMA_STAGE1DUMP") != NULL;
+        static int shown;
+        if (on && shown < 6 && d->texop[1] == 4 && d->stage_tex[1]) {
+            shown++;
+            fprintf(stderr, "[st1] fvf=%08X stride=%u base=%08X start=%u count=%u tex0=%08X tex1=%08X\n",
+                    d->fvf, stride, base, start, count, d->cur_tex, d->stage_tex[1]);
+            for (uint32_t vi = 0; vi < 4 && vi < count; vi++) {
+                const uint8_t *p = (const uint8_t *)hle_ptr(base + (start + vi) * stride);
+                fprintf(stderr, "   v%u:", vi);
+                for (uint32_t b = 0; b < stride && b < 48; b++) fprintf(stderr, " %02X", p[b]);
+                fprintf(stderr, "\n");
+            }
+        }
+    }
     uint32_t tex = d->cur_tex;
     g_cur_prim = type;
     int step = (type==D3DPT_TRIANGLELIST)?3:(type==D3DPT_TRIANGLESTRIP||type==D3DPT_TRIANGLEFAN)?1:0;
@@ -1809,6 +1962,8 @@ static void dv_SetRenderState(void) {
             if (!dup && n < 256) { seen[n++] = s; fprintf(stderr, "[rs] id=%u first=%u\n", s, v); }
         }
     }
+    if ((s == 19 || s == 20) && getenv("MONTEZUMA_PROBE_PX"))
+        fprintf(stderr, "[rsblend] f=%u s=%u v=%u guest=%08X\n", g_rt_frame, s, v, g_cur_func);
     T("SetRenderState %u=%u\n",s,v); RET(D3D_OK,3);
 }
 static void dv_GetRenderState(void) {
@@ -1987,6 +2142,40 @@ static void dv_DrawIndexedPrimitive(void) {
             fprintf(stderr, "[probe]   idx[%u]=%u v=(%.2f, %.2f, %.2f) uv=(%.3f, %.3f) dif=%08X -> screen=(%.1f, %.1f) iw=%.4f %s\n",
                     k, i0, t.x, t.y, t.z, t.u, t.v, t.diffuse, s.x, s.y, s.iw,
                     ok ? "" : "BEHIND");
+        }
+    }
+    {   /* MONTEZUMA_STAGE1DUMP: raw vertex bytes of a two-stage draw. */
+        static int on = -1;
+        if (on < 0) on = getenv("MONTEZUMA_STAGE1DUMP") != NULL;
+        static int shown, shown2;
+        if (on && shown2 < 3 && d->cur_tex == 0x16DE45E0u && d->texop[1] == 4 && d->stage_tex[1]) {
+            shown2++;
+            fprintf(stderr, "[st1full] fvf=%08X stride=%u start=%u nidx=%u tex1=%08X\n",
+                    d->fvf, stride, start, nidx, d->stage_tex[1]);
+            for (uint32_t k = 0; k < nidx && k < 60; k++) {
+                uint32_t ix = is32 ? ((const uint32_t*)ip)[start + k]
+                                   : (uint32_t)((const uint16_t*)ip)[start + k];
+                const uint8_t *p = (const uint8_t *)hle_ptr(vdata + (ix + d->base_vertex) * stride);
+                fprintf(stderr, "   i%u idx=%u raw=", k, ix);
+                for (uint32_t b = 0; b < stride && b < 36; b++) fprintf(stderr, "%02X", p[b]);
+                float f[8]; memcpy(f, p, 32);
+                fprintf(stderr, "  f=(%.2f,%.2f,%.2f,%.3f | %.4f,%.4f,%.4f,%.4f)\n",
+                        f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+            }
+        }
+        if (on && shown < 4000 && d->texop[1] == 4 && d->stage_tex[1]) {
+            shown++;
+            fprintf(stderr, "[st1] fvf=%08X stride=%u vb=%08X start=%u nidx=%u tex0=%08X tex1=%08X\n",
+                    d->fvf, stride, vdata, start, nidx, d->cur_tex, d->stage_tex[1]);
+            for (uint32_t k = 0; k < 4 && k < nidx; k++) {
+                uint32_t ix = is32 ? ((const uint32_t*)ip)[start + k]
+                                   : (uint32_t)((const uint16_t*)ip)[start + k];
+                const uint8_t *p = (const uint8_t *)hle_ptr(vdata + (ix + d->base_vertex) * stride);
+                float f[8]; memcpy(f, p, sizeof f);
+                fprintf(stderr, "   idx%u=%u pos=(%.1f,%.1f,%.1f,%.3f) dif=%08X uv=(%.4f,%.4f) tail=(%.4f,%.4f)\n",
+                        k, ix, f[0], f[1], f[2], f[3], *(const uint32_t*)(p + 16), f[5], f[6], f[7],
+                        stride >= 36 ? *(const float*)(p + 32) : 0.0f);
+            }
         }
     }
     #define IDXAT(k) (is32 ? ((const uint32_t*)ip)[(k)] : (uint32_t)((const uint16_t*)ip)[(k)])

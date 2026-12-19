@@ -122,6 +122,11 @@ static int drawlog_on(void) {
     if (on < 0) on = getenv("MZ_VK_DRAWLOG") != NULL;
     return on;
 }
+static int fblog_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("MZ_VK_FBLOG") != NULL;
+    return on;
+}
 #endif
 
 #ifdef MZ_WITH_VK
@@ -184,6 +189,10 @@ static int build_shaders(const mz_draw_cmd_t *cmd, uint32_t w, uint32_t h,
     memcpy(sg.rs, rs, sizeof sg.rs);
     memcpy(sg.tss, tss, sizeof sg.tss);
     sg.sampler_tex[0] = cmd->st.texture ? 1u : 0u;
+    /* Stage 1 samples the second bound texture (the hover highlight's radial
+     * glow). Leaving this zero made the generator stop at stage 1, so the
+     * mask went to the GPU unattenuated. */
+    sg.sampler_tex[1] = cmd->st.texture1 ? 1u : 0u;
     sg.viewport[0] = (uint32_t)cmd->vp_x;
     sg.viewport[1] = (uint32_t)cmd->vp_y;
     sg.viewport[2] = w;
@@ -448,11 +457,11 @@ static uint64_t tex_key_for(const uint8_t *tex, uint32_t w, uint32_t h,
  * guest source bytes per surface.  A hit is one memcmp() of the source bytes;
  * only an actual pixel change re-converts, and only a new content gets a new
  * key, so unchanged textures upload to the GPU once and stay cached there. */
-static const uint8_t *texture_rgba(const mz_draw_cmd_t *cmd,
-                                   uint32_t *w, uint32_t *h,
-                                   uint64_t *out_key) {
+static const uint8_t *texture_rgba_id(uint32_t tex_id,
+                                      uint32_t *w, uint32_t *h,
+                                      uint64_t *out_key) {
     static const uint8_t white[4] = { 255, 255, 255, 255 };
-    const mz_tex_entry_t *e = cmd->st.texture ? mz_tex_find(cmd->st.texture) : NULL;
+    const mz_tex_entry_t *e = tex_id ? mz_tex_find(tex_id) : NULL;
     struct vk_tex_cache_ent *te = NULL;
     uint32_t fmt, i;
     size_t need, srcn;
@@ -544,6 +553,43 @@ static const uint8_t *texture_rgba(const mz_draw_cmd_t *cmd,
         te->src_len = srcn;
         te->used_frame = g.tex_frame;
         te->key = tex_key_for(te->rgba, e->w, e->h, te);
+        {   /* MZ_VK_TEXTURE_DUMP=<dir>: one PPM per converted texture, named by
+             * guest object id, so a GPU-side colour/art mismatch can be traced
+             * to the exact surface.  Diagnostics only. */
+            static int dump_on = -1; static uint32_t dumped[512]; static int nd;
+            if (dump_on < 0) dump_on = getenv("MZ_VK_TEXTURE_DUMP") != NULL;
+            if (dump_on && nd < 512) {
+                int seen = 0;
+                for (i = 0; i < (uint32_t)nd; i++) if (dumped[i] == tex_id) { seen = 1; break; }
+                if (!seen) {
+                    char p[600];
+                    const char *dir = getenv("MZ_VK_TEXTURE_DUMP");
+                    dumped[nd++] = tex_id;
+                    snprintf(p, sizeof p, "%s/vktex_%08X_%llx.ppm", dir, tex_id,
+                             (unsigned long long)te->key);
+                    FILE *f = fopen(p, "wb");
+                    if (f) {
+                        fprintf(f, "P6\n%u %u\n255\n", te->w, te->h);
+                        for (uint32_t yy = 0; yy < te->h; yy++)
+                            for (uint32_t xx = 0; xx < te->w; xx++) {
+                                const uint8_t *pp = te->rgba + ((size_t)yy * te->w + xx) * 4;
+                                fputc(pp[0], f); fputc(pp[1], f); fputc(pp[2], f);
+                            }
+                        fclose(f);
+                        snprintf(p, sizeof p, "%s/vktex_%08X_%llx.pga", dir, tex_id,
+                                 (unsigned long long)te->key);
+                        f = fopen(p, "wb");
+                        if (f) {
+                            fprintf(f, "P5\n%u %u\n255\n", te->w, te->h);
+                            for (uint32_t yy = 0; yy < te->h; yy++)
+                                for (uint32_t xx = 0; xx < te->w; xx++)
+                                    fputc(te->rgba[((size_t)yy * te->w + xx) * 4 + 3], f);
+                            fclose(f);
+                        }
+                    }
+                }
+            }
+        }
         *w = e->w;
         *h = e->h;
         *out_key = te->key;
@@ -554,6 +600,12 @@ static const uint8_t *texture_rgba(const mz_draw_cmd_t *cmd,
 white_fallback:
     *w = *h = 1;
     return white;
+}
+
+static const uint8_t *texture_rgba(const mz_draw_cmd_t *cmd,
+                                   uint32_t *w, uint32_t *h,
+                                   uint64_t *out_key) {
+    return texture_rgba_id(cmd->st.texture, w, h, out_key);
 }
 
 /* Pack one triangle exactly as mz_sg_fvf_layout() describes it: the Vulkan
@@ -582,8 +634,13 @@ static uint32_t pack_vertices(const mz_draw_cmd_t *cmd, const mz_sg_layout_t *L,
                 if (at->type == 4) memcpy(p, &v->diffuse, 4);
                 break;
             case 5:  /* texcoord */
-                if (at->type == 0) memcpy(p, &v->u, 4);
-                else if (at->type >= 1) memcpy(p, &v->u, 8);
+                if (at->usage_index == 0) {
+                    if (at->type == 0) memcpy(p, &v->u, 4);
+                    else if (at->type >= 1) memcpy(p, &v->u, 8);
+                } else if (at->usage_index == 1) {
+                    if (at->type == 0) memcpy(p, &v->u1, 4);
+                    else if (at->type >= 1) memcpy(p, &v->u1, 8);
+                }
                 break;
             case 4:  /* point size */
                 if (at->type == 0) { float one = 1.0f; memcpy(p, &one, 4); }
@@ -753,6 +810,44 @@ static void try_present(uint32_t w, uint32_t h) {
     }
 }
 
+/* Android resume: the activity's native window was destroyed while paused and
+ * SDL attached a new ANativeWindow when the surface came back.  Our
+ * VkSurfaceKHR (and every swapchain made from it) refers to the dead window:
+ * acquire/present fail from then on and the screen stays black, so asking
+ * SDL for a surface again and rebuilding the swapchain -- mz_vk_surface_set
+ * waits for the device to go idle, drops the old swapchain/surface and makes
+ * the new one -- is the only way back.  screen.c calls this on
+ * SDL_WINDOWEVENT_RESTORED.  Desktop platforms never destroy the window
+ * under a live surface, so the hook does not exist there. */
+#ifdef __ANDROID__
+static void present_surface_recreate(void) {
+    SDL_Window *win = hle_screen_sdl_window();
+    VkSurfaceKHR surf = NULL;
+    void *inst = mz_vk_instance();
+    char err[256] = "";
+    uint32_t sw = 0, sh = 0;
+
+    if (!g.present_ok || g.mode != MODE_GPU) return;
+    if (!win || !inst) return;
+    if (SDL_Vulkan_CreateSurface(win, (VkInstance)inst, &surf) != SDL_TRUE) {
+        fprintf(stderr, "[vk] resume: SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+        return;
+    }
+    if (mz_vk_surface_set((void *)(uintptr_t)surf, g.frame_w, g.frame_h,
+                          err, sizeof err) != 0) {
+        fprintf(stderr, "[vk] resume: surface_set failed: %s\n", err);
+        return;
+    }
+    mz_vk_present_size(&sw, &sh);
+    if (sw && sh) {
+        g.pres_w = sw;
+        g.pres_h = sh;
+        update_picture_mapping();
+    }
+    fprintf(stderr, "[vk] resume: window surface rebuilt, swapchain %ux%u\n", sw, sh);
+}
+#endif /* __ANDROID__ */
+
 #endif /* MZ_WITH_VK */
 
 /* ------------------------------------------------------------------ */
@@ -775,8 +870,14 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
     if (build_shaders(cmd, w, h, &L, &P, &key, &why) != 0) {
         ++g.gen_failures;
         if (g.gen_failures <= 4)
-            fprintf(stderr, "[vk] shader gen failed: %s (fvf=%08x)\n",
-                    why ? why : "?", cmd->st.fvf);
+            fprintf(stderr, "[vk] shader gen failed: %s (fvf=%08x"
+                    " st0=%08x op=%u,%08x,%08x aop=%u,%08x,%08x"
+                    " st1=%08x op=%u,%08x,%08x aop=%u,%08x,%08x)\n",
+                    why ? why : "?", cmd->st.fvf,
+                    cmd->st.texture, cmd->st.texop[0], cmd->st.texarg1[0], cmd->st.texarg2[0],
+                    cmd->st.alphaop[0], cmd->st.alphaarg1[0], cmd->st.alphaarg2[0],
+                    cmd->st.texture1, cmd->st.texop[1], cmd->st.texarg1[1], cmd->st.texarg2[1],
+                    cmd->st.alphaop[1], cmd->st.alphaarg1[1], cmd->st.alphaarg2[1]);
         mz_render_cpu_draw(cmd);
         return;
     }
@@ -800,9 +901,9 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
         mz_vk_pipe_t pipe;
         uint8_t verts[512];   /* 3 * max FVF stride (16 attrs * 16 bytes) */
         uint32_t stride;
-        const uint8_t *tex;
-        uint32_t tw, th;
-        uint64_t tkey;
+        const uint8_t *tex, *tex1;
+        uint32_t tw, th, tw1, th1;
+        uint64_t tkey, tkey1;
         uint8_t vsc[MZ_VK_VSC_SIZE], vsp[MZ_VK_VSP_SIZE];
         uint8_t psc[MZ_VK_PSC_SIZE], psp[MZ_VK_PSP_SIZE];
         mz_vk_draw_t d;
@@ -814,6 +915,18 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
         if (g.stats_on) g.t_sh += mz_perf_now() - t0;
         if (!ent) {
             ++g.cache_miss;
+            if (fblog_on()) {
+                static unsigned long fb_n;
+                if (fb_n++ < 200)
+                    fprintf(stderr, "[vkfb] %lu f=%u cache-miss fvf=%08x tex=%08x tex1=%08x"
+                                    " op0=%u/%08x/%08x aop0=%u op1=%u/%08x/%08x aop1=%u at=%u/%u\n",
+                            fb_n, g.dbg_frame, (unsigned)cmd->st.fvf, cmd->st.texture,
+                            cmd->st.texture1,
+                            cmd->st.texop[0], cmd->st.texarg1[0], cmd->st.texarg2[0],
+                            cmd->st.alphaop[0], cmd->st.texop[1], cmd->st.texarg1[1],
+                            cmd->st.texarg2[1], cmd->st.alphaop[1],
+                            cmd->st.alphatest, cmd->st.alpharef);
+            }
             mz_render_cpu_draw(cmd);
             return;
         }
@@ -832,7 +945,9 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
                                 (c & 255u) << 8 | ((c >> 24) & 255u);
                 if (mz_vk_frame_begin(g.frame_w, g.frame_h, rgba,
                                       err, sizeof err) != 0) {
-                    fprintf(stderr, "[vk] frame_begin: %s\n", err);
+                    static int begin_shown;
+                    if (begin_shown++ < 4)
+                        fprintf(stderr, "[vk] frame_begin: %s\n", err);
                     mz_render_cpu_draw(cmd);
                     return;
                 }
@@ -847,6 +962,37 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
                 return;
             }
             tex = texture_rgba(cmd, &tw, &th, &tkey);
+            tex1 = (cmd->st.texture1 &&
+                    (cmd->st.texop[1] > 1 || cmd->st.alphaop[1] > 1))
+                   ? texture_rgba_id(cmd->st.texture1, &tw1, &th1, &tkey1) : NULL;
+            if (!tex1) { tw1 = th1 = 1; tkey1 = 0; }
+            {   /* MZ_VK_TEXDRAW=<hex>: full render state of the first draws
+                 * touching that guest texture (diagnostics). */
+                static int td_on = -1; static uint32_t td_tex; static int td_n;
+                if (td_on < 0) {
+                    td_on = 0;
+                    const char *e = getenv("MZ_VK_TEXDRAW");
+                    if (e) { td_tex = (uint32_t)strtoul(e, NULL, 16); td_on = 1; }
+                }
+                if (td_on && (cmd->st.texture == td_tex || cmd->st.texture1 == td_tex) && td_n < 80) {
+                    td_n++;
+                    fprintf(stderr, "[vktexdraw] #%d f=%u tex=%08x tex1=%08x fvf=%08x"
+                                    " cop=%u/%08x/%08x aop=%u/%08x/%08x"
+                                    " b=%u/%u/%u at=%u/%u/%u"
+                                    " cop1=%u/%08x/%08x aop1=%u/%08x/%08x tf=%08x"
+                                    " dif=%08x uv0=(%.3f,%.3f) uv1=(%.3f,%.3f) lin=%u/%u\n",
+                            td_n, g.dbg_frame, cmd->st.texture, cmd->st.texture1, cmd->st.fvf,
+                            cmd->st.texop[0], cmd->st.texarg1[0], cmd->st.texarg2[0],
+                            cmd->st.alphaop[0], cmd->st.alphaarg1[0], cmd->st.alphaarg2[0],
+                            cmd->st.alphablend, cmd->st.srcblend, cmd->st.dstblend,
+                            cmd->st.alphatest, cmd->st.alphafunc, cmd->st.alpharef,
+                            cmd->st.texop[1], cmd->st.texarg1[1], cmd->st.texarg2[1],
+                            cmd->st.alphaop[1], cmd->st.alphaarg1[1], cmd->st.alphaarg2[1],
+                            cmd->st.texfactor, cmd->v[0].diffuse,
+                            cmd->v[0].u, cmd->v[0].v, cmd->v[0].u1, cmd->v[0].v1,
+                            cmd->st.texlin[0], cmd->st.texlin[1]);
+                }
+            }
             if (g.stats_on) g.t_tex += mz_perf_now() - tp;
             tp = g.stats_on ? mz_perf_now() : 0;
             fill_constants(cmd, &P, &L, g.frame_w, g.frame_h, vsc, vsp, psc, psp);
@@ -860,10 +1006,66 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
         }
         if (drawlog_on()) {
             static unsigned long dbg_n;
-            fprintf(stderr, "[draw] %lu f=%u fvf=%08x stride=%u tex=%ux%u tk=%016llx prog=%016llx blend=%d\n",
+            fprintf(stderr, "[draw] %lu f=%u fvf=%08x stride=%u tex=%08x %ux%u tk=%016llx prog=%016llx blend=%d\n",
                     dbg_n++, g.dbg_frame, (unsigned)cmd->st.fvf, stride,
-                    tw, th, (unsigned long long)tkey, (unsigned long long)key,
+                    cmd->st.texture, tw, th, (unsigned long long)tkey, (unsigned long long)key,
                     cmd->st.alphablend ? 1 : 0);
+        }
+        {   /* MZ_VK_RECTTRACE="x0,y0,x1,y1": VK-side twin of MONTEZUMA_RECTTRACE
+             * (which only exists in the CPU raster).  Logs unique binds whose
+             * RHW screen bbox intersects the rect.  The first rectangle may be
+             * followed by ":frame_min" to start after the loading screens. */
+            static int vt_on = -1, vx0, vy0, vx1, vy1; static uint32_t vfrom;
+            if (vt_on < 0) {
+                vt_on = 0;
+                const char *e = getenv("MZ_VK_RECTTRACE");
+                if (e && sscanf(e, "%d,%d,%d,%d:%u", &vx0, &vy0, &vx1, &vy1, &vfrom) >= 4) vt_on = 1;
+            }
+            if (vt_on && g.dbg_frame >= vfrom) {
+                float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
+                float u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
+                for (int k = 0; k < 3; k++) {
+                    float x = cmd->v[k].x, y = cmd->v[k].y;
+                    if (!(cmd->st.fvf & 0x4u)) {
+                        const float *m = cmd->mvp;
+                        float z = cmd->v[k].z;
+                        float cx = x*m[0] + y*m[4] + z*m[8] + m[12];
+                        float cy = x*m[1] + y*m[5] + z*m[9] + m[13];
+                        float cw = x*m[3] + y*m[7] + z*m[11] + m[15];
+                        if (!(cw > 1e-6f)) { x = -1e9f; y = -1e9f; }
+                        else {
+                            x = (cx / cw + 1.0f) * 0.5f * (float)cmd->vp_w + (float)cmd->vp_x;
+                            y = (1.0f - cy / cw) * 0.5f * (float)cmd->vp_h + (float)cmd->vp_y;
+                        }
+                    }
+                    if (x < bx0) bx0 = x; if (x > bx1) bx1 = x;
+                    if (y < by0) by0 = y; if (y > by1) by1 = y;
+                    if (cmd->v[k].u < u0) u0 = cmd->v[k].u; if (cmd->v[k].u > u1) u1 = cmd->v[k].u;
+                    if (cmd->v[k].v < v0) v0 = cmd->v[k].v; if (cmd->v[k].v > v1) v1 = cmd->v[k].v;
+                }
+                if (bx1 > vx0 && bx0 < vx1 && by1 > vy0 && by0 < vy1 &&
+                    bx1 - bx0 <= 420 && by1 - by0 <= 420) {
+                    static uint64_t seen[4096]; static int nseen;
+                    uint64_t sig = (uint64_t)cmd->st.texture * 0x9E3779B1u ^ (uint64_t)cmd->st.texture1 * 0x85EBCA77u
+                                 ^ ((uint64_t)(int)bx0 << 20) ^ ((uint64_t)(int)by0 << 40)
+                                 ^ ((uint64_t)(int)bx1 << 8) ^ (uint64_t)(int)by1;
+                    int dup = 0;
+                    for (int i = 0; i < nseen; i++) if (seen[i] == sig) { dup = 1; break; }
+                    if (!dup && nseen < 4096) {
+                        seen[nseen++] = sig;
+                        fprintf(stderr, "[vkrect] f=%u tex=%08X(%ux%u) tex1=%08X(%ux%u) fvf=%08X bb=(%.0f,%.0f)-(%.0f,%.0f)"
+                                        " uv=(%.3f,%.3f)-(%.3f,%.3f) tk=%016llx ab=%u s/d=%u/%u op0=%u a1_0=%08X aop0=%u"
+                                        " op1=%u a1_1=%08X aop1=%u at=%u/%u\n",
+                                g.dbg_frame, cmd->st.texture, tw, th, cmd->st.texture1, tw1, th1,
+                                (unsigned)cmd->st.fvf, bx0, by0, bx1, by1, u0, v0, u1, v1,
+                                (unsigned long long)tkey, cmd->st.alphablend,
+                                cmd->st.srcblend, cmd->st.dstblend,
+                                cmd->st.texop[0], cmd->st.texarg1[0], cmd->st.alphaop[0],
+                                cmd->st.texop[1], cmd->st.texarg1[1], cmd->st.alphaop[1],
+                                cmd->st.alphatest, cmd->st.alpharef);
+                    }
+                }
+            }
         }
         memset(&d, 0, sizeof d);
         d.width = g.frame_w; d.height = g.frame_h;
@@ -874,6 +1076,8 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
         d.ps_const = psc; d.ps_param = psp;
         d.tex_rgba = tex; d.tex_w = tw; d.tex_h = th;
         d.tex_key = tkey;
+        d.tex1_rgba = tex1; d.tex1_w = tw1; d.tex1_h = th1;
+        d.tex1_key = tkey1;
         d.verts = verts; d.vert_count = 3; d.vert_stride = stride;
         d.layout = &L;
         d.clear = 0;
@@ -883,6 +1087,11 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
                          : cmd->st.texaddu[0] == 2 || cmd->st.texaddu[0] == 4 ? 0 : 1;
         d.sampler_addr_v = cmd->st.texaddrv[0] == 3 ? 2
                          : cmd->st.texaddrv[0] == 2 || cmd->st.texaddrv[0] == 4 ? 0 : 1;
+        d.sampler1_filter = (uint8_t)(cmd->st.texlin[1] ? 1 : 0);
+        d.sampler1_addr_u = cmd->st.texaddu[1] == 3 ? 2
+                          : cmd->st.texaddu[1] == 2 || cmd->st.texaddu[1] == 4 ? 0 : 1;
+        d.sampler1_addr_v = cmd->st.texaddrv[1] == 3 ? 2
+                          : cmd->st.texaddrv[1] == 2 || cmd->st.texaddrv[1] == 4 ? 0 : 1;
         {
             uint64_t tp = g.stats_on ? mz_perf_now() : 0;
             rc = mz_vk_frame_draw(&d, err, sizeof err);
@@ -951,11 +1160,12 @@ static void vk_frame(void *ctx, uint32_t frame_no) {
 #ifdef MZ_WITH_VK
         mz_vk_stats_t st;
         mz_vk_get_stats(&st);
-        fprintf(stderr, "[vk] frame=%u gpu=%llu cpu=%llu miss=%llu shaders=%u present=%llu "
+        fprintf(stderr, "[vk] frame=%u gpu=%llu cpu=%llu miss=%llu genfail=%llu shaders=%u present=%llu "
                         "texup=%u texhit=%llu texconv=%llu sghit=%llu sggen=%llu\n",
                 frame_no, (unsigned long long)g.gpu_draws,
                 (unsigned long long)g.cpu_fallback,
-                (unsigned long long)g.cache_miss, g.ncache,
+                (unsigned long long)g.cache_miss,
+                (unsigned long long)g.gen_failures, g.ncache,
                 (unsigned long long)g.presents, st.tex_uploads,
                 (unsigned long long)g.tex_hit, (unsigned long long)g.tex_conv,
                 (unsigned long long)g.sg_hit, (unsigned long long)g.sg_gen);
@@ -1018,6 +1228,13 @@ void mz_vk_backend_init(void) {
     g.stats_on = getenv("MONTEZUMA_VK_STATS") != NULL;
 #ifdef MZ_WITH_VK
     cache_load();
+#ifdef __ANDROID__
+    /* the window's native surface is replaced across a background/foreground
+     * cycle; screen.c reports it so present_surface_recreate can rebuild the
+     * Vulkan surface and swapchain (otherwise resume is a permanent black
+     * screen) */
+    hle_screen_resumed_hook = present_surface_recreate;
+#endif
 #endif
     mz_render_register(&g_be);
 }

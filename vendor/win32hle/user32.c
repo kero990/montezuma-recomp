@@ -2055,7 +2055,8 @@ static void u_GetKeyboardState(void) { memcpy(APTR(0), g_keys, 256); RET(1, 1); 
 static void u_GetCursorPos(void) {
     if (A32(0)) MEM32(A32(0)) = (uint32_t)g_cursor_x, MEM32(A32(0) + 4) = (uint32_t)g_cursor_y;
     { static int on = -1; if (on < 0) on = getenv("HLE_KEYPROBE") != NULL;
-      if (on) fprintf(stderr, "[key] GetCursorPos -> %d,%d\n", g_cursor_x, g_cursor_y); }
+      if (on) fprintf(stderr, "[key] GetCursorPos -> %d,%d (import 0x%08X, guest 0x%08X)\n",
+                      g_cursor_x, g_cursor_y, hle_last_import_va(), g_cur_func); }
     RET(1, 1);
 }
 void (*hle_cursor_hook)(int x, int y);                   /* a host that moves its own pointer */

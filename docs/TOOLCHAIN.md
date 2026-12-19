@@ -85,7 +85,7 @@ CI 恢复缓存后会再跑一次 `patch_eh.py` + `patch_dispatch.py`。
 - **guest 是 32 位语义**：x86 寄存器是全局 `uint32_t`（`g_eax`/`g_ecx`/`g_esp`…），访存
   `ADDR(va) = va + RECOMP_MEM_BASE`。宿主必须 64 位，但架构任意（x86_64/aarch64/…）。
 - **guest 内存**：默认把 4 GB 映射在 16 TiB（`MONTEZUMA_MEM_BASE`）；Android 等 39 位 VA
-  内核默认 `MONTEZUMA_DYNAMIC_MEM=ON`，运行期选基址（语义一致，每次访存多一次加载）。
+  内核以及 iOS 默认 `MONTEZUMA_DYNAMIC_MEM=ON`，运行期选基址（语义一致，每次访存多一次加载）。
 - **HLE shim ABI**：每个 Win32 导入是 `void(void)` 的 C 函数；进入时 `g_esp` 指向
   `[ret][arg0][arg1]...`，用 `A32/APTR/ASTR` 取参，用 `RET(v,n)/RETV(n)/RETP(p,n)` 返回并弹栈。
   `n` 是 stdcall 被调方弹的参数个数（**含 this**）。写错会栈漂移，用

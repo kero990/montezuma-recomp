@@ -94,8 +94,22 @@ un4seen 确实有 Linux 版 BASS（`libbass.so`），但对这个移植没有帮
 ## 跨架构
 
 - guest 内存基址 `RECOMP_MEM_BASE=0x100000000000`（16 TiB）在 48 位用户地址空间的
-  x86_64 / aarch64 / riscv64 / loongarch64 上都空闲；若主机是 39 位 VA 或该地址被占，
-  用 `-DMONTEZUMA_DYNAMIC_MEM=ON` 让主机自选基址（慢一点，行为一致）。
+  x86_64 / aarch64 / riscv64 / loongarch64 上都空闲；若主机是 39 位 VA、iOS 设备或该地址被占，
+  `CMakeLists.txt` 在 `ANDROID`/`IOS` 下默认 `MONTEZUMA_DYNAMIC_MEM=ON`（也可显式打开），
+  让主机自选基址（慢一点，行为一致）。
+- D3D8 的格式编号：`D3DFMT_A8 = 28`、`D3DFMT_L8 = 50`、`D3DFMT_A8L8 = 51`。曾经把 51 当成 A8
+  （bpp=1），导致锁定宝石的锁链遮罩（`Chain.png` 的 A8L8 副本）按 1 字节/像素读写：pitch 只有
+  一半，解码/拷贝出的遮罩全是隔列条纹，Vulkan 用上它后锁链只剩暗色网点，CPU 则把整格盖成黑块。
+  现在 51 按 16 位 L8A8 处理（低字节亮度、高字节 alpha），`sample_tex`、`bpp_of`/`make_surface`、
+  `mz_tex_fmt` 三处一致。走 Vulkan 时锁定格还会额外触发一个阶段 0 `SELECTARG1(TEXTURE)` +
+  阶段 1 `MODULATE(DIFFUSE,CURRENT)` / alpha `MODULATE(TEXTURE,CURRENT)` 的两阶段状态，它原先
+  不在内置 SPIR-V 缓存里而走 CPU 回退（Vulkan 呈现时回退结果不可见），用 `vkprobe` 重新采集后
+  内置缓存从 3 对增加到 4 对；`work/vk_shaders.bin`、`work/vk_shaders_src/` 已同步。
+- Android 切后台再回来黑屏：暂停时 `ANativeWindow` 被销毁，恢复后 SDL 换上新窗口，但
+  `VkSurfaceKHR`/swapchain 仍绑着旧窗口，acquire/present 永久失败。`screen.c` 在
+  `SDL_WINDOWEVENT_RESTORED`（`__ANDROID__`）调用 `hle_screen_resumed_hook`，
+  `mz_vk_backend.c` 的 `present_surface_recreate()` 用 `SDL_Vulkan_CreateSurface` 重建 surface 并
+  重建 swapchain；该钩子仅在 Android 编译。
 - 代码里唯一按 ABI 分流的是 `src/crash_trace.c` 的信号上下文
   （x86-64 用 `gregs[REG_RIP]`，arm64 用 `mcontext.pc/sp/regs[29]`）。
 - `__rdtsc` 在非 x86 主机上退化为 `clock_gettime(CLOCK_MONOTONIC)` 的纳秒计数

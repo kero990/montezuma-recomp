@@ -20,7 +20,9 @@
     `src/main.c` 在 `__ANDROID__ || MZ_IOS` 下包含 `<SDL2/SDL_main.h>`，把 `main` 改名为 `SDL_main`。
   - iOS：`add_executable(... MACOSX_BUNDLE)`，SDL 的 UIKit `main` 调用 `SDL_main`。
 - **guest 地址空间**：Android arm64 内核常是 39 位用户 VA（512 GiB），16 TiB 的
-  `RECOMP_MEM_BASE` 映射不了，`CMakeLists.txt` 在 `ANDROID` 下默认
+  `RECOMP_MEM_BASE` 映射不了；iOS 设备也会拒绝固定 16 TiB 槽位（启动即报
+  `cannot reserve the guest's 4 GB at 0x100000000000 (RECOMP_MEM_BASE): the range is in use`）。
+  `CMakeLists.txt` 在 `ANDROID` 或 `IOS` 下默认
   `MONTEZUMA_DYNAMIC_MEM=ON`（g_mem_base 运行期挑选，语义相同，只是每次 guest 访问多一次加载）。
 - **渲染**：`ANDROID` 下默认 `MONTEZUMA_VK=ON`；`main.c` 在移动端默认设
   `MONTEZUMA_RENDER_BACKEND=vk`，没有 Vulkan 设备时照旧回退 CPU 软光栅。

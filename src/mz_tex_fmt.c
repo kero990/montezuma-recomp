@@ -12,7 +12,8 @@ int mz_tex_fmt_bpp(uint32_t fmt) {
     case MZ_FMT_R5G6B5:
     case MZ_FMT_X1R5G5B5:
     case MZ_FMT_A1R5G5B5:
-    case MZ_FMT_A4R4G4B4: return 2;
+    case MZ_FMT_A4R4G4B4:
+    case MZ_FMT_A8L8:     return 2;
     case MZ_FMT_L8:
     case MZ_FMT_A8:       return 1;
     default:              return 0;
@@ -50,6 +51,15 @@ int mz_tex_fmt_row(uint32_t fmt, const uint8_t *src, uint8_t *dst, uint32_t w) {
             const uint8_t *s = src + (size_t)x * 3;
             uint8_t *d = dst + (size_t)x * 4;
             d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
+        }
+        return 1;
+    case MZ_FMT_A8L8:
+        /* D3DFMT_A8L8 = 16-bit luminance + alpha: low byte luminance, high
+         * byte alpha (D3DFMT_A8 is 28, not 51: 51 is A8L8). */
+        for (x = 0; x < w; ++x) {
+            const uint8_t *s = src + (size_t)x * 2;
+            uint8_t *d = dst + (size_t)x * 4;
+            d[0] = s[0]; d[1] = s[0]; d[2] = s[0]; d[3] = s[1];
         }
         return 1;
     case MZ_FMT_R5G6B5:

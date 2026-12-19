@@ -51,8 +51,17 @@ void mz_rs_emit(const mz_draw_state_t *st,
     put(render_state, render_state_set, MZ_RS_FOGENABLE,        0);
     put(render_state, render_state_set, MZ_RS_SPECULARENABLE,   0);
 
-    /* Per-texture-stage states: stages 0 and 1 from our snapshot. */
+    /* Per-texture-stage states: stages 0 and 1 from our snapshot; every later
+     * stage is disabled (D3DTOP_DISABLE = 1).  Zeroed slots are NOT the same
+     * thing: the shader generator reads op 0 as an unknown operation and
+     * refuses to build the program, which made any draw whose stage 1 is
+     * active fail generation and fall back to the CPU raster. */
     if (tss) {
+        for (uint32_t s = 0; s < MZ_TSS_STAGES; ++s) {
+            tss[s][MZ_TSS_COLOROP]       = 1;
+            tss[s][MZ_TSS_ALPHAOP]       = 1;
+            tss[s][MZ_TSS_TEXCOORDINDEX] = s;  /* stage s samples texcoord s */
+        }
         for (uint32_t s = 0; s < 2; ++s) {
             tss[s][MZ_TSS_COLOROP]       = st->texop[s];
             tss[s][MZ_TSS_COLORARG1]     = st->texarg1[s];
@@ -60,7 +69,6 @@ void mz_rs_emit(const mz_draw_state_t *st,
             tss[s][MZ_TSS_ALPHAOP]       = st->alphaop[s];
             tss[s][MZ_TSS_ALPHAARG1]     = st->alphaarg1[s];
             tss[s][MZ_TSS_ALPHAARG2]     = st->alphaarg2[s];
-            tss[s][MZ_TSS_TEXCOORDINDEX] = s;  /* stage s samples texcoord s */
         }
     }
 

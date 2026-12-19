@@ -29,7 +29,8 @@ void mz_render_register(const mz_render_backend_t *be) {
     if (be && be->name)
         fprintf(stderr, "[render] backend = %s\n", be->name);
     else
-        fprintf(stderr, "[render] backend = cpu (default)\n");
+        fprintf(stderr, "[render] backend = cpu (software rasteriser, slow; "
+                        "use run-game.sh or set MONTEZUMA_RENDER_BACKEND=vk)\n");
 }
 
 void mz_render_set_cpu_draw(mz_render_draw_fn fn, void *ctx) {

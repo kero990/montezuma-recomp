@@ -123,6 +123,7 @@ uint32_t hle_resolve_or_stub(const char *name);
 
 /* Human name for a synthetic shim VA (for traces/faults), or NULL. */
 const char *hle_name(uint32_t va);
+uint32_t hle_last_import_va(void);
 /* called when guest memory runs out (the heap or pages): a host's log may
  * want to know */
 extern void (*hle_on_alloc_fail)(const char *what, uint32_t n);
@@ -367,6 +368,11 @@ extern int (*hle_screen_key_hook)(int sdl_scancode, int down);   /* nonzero: the
  * the machine: a host polls what SDL has no events for here (a game controller
  * it turns into the mouse and keys, through hle_input_*). */
 extern void (*hle_screen_poll_hook)(void);
+/* Android only: the activity came back to the foreground and its window
+ * surface was recreated (SDL_WINDOWEVENT_RESTORED).  A host whose swapchain
+ * was bound to the old native window must build a fresh surface/swapchain
+ * here, before its next present -- otherwise the screen stays black. */
+extern void (*hle_screen_resumed_hook)(void);
 /* Whether the window gives the game the mouse's movement alone (SDL's relative
  * mode, for an exclusive DirectInput mouse). */
 int hle_screen_relative(void);
