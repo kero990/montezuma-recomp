@@ -5,8 +5,22 @@
  * macOS/iOS 10.12+, all of which this port targets.  On anything else the
  * instrumentation compiles to a no-op rather than breaking the build.
  */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L   /* nanosleep / clock_gettime with -std=c11 */
+#endif
 #include "mz_perf.h"
-#include "win32hle.h"
+/* The sampling profiler hooks the win32hle shim table; standalone host tests
+ * (test_vk_offscreen) compile mz_perf.c without vendor/win32hle on the
+ * include path, so fall back to a no-op profiler there. */
+#if defined(__has_include)
+# if __has_include("win32hle.h")
+#  include "win32hle.h"
+#  define MZ_PERF_HAVE_HLE 1
+# endif
+#endif
+#ifndef MZ_PERF_HAVE_HLE
+#define MZ_PERF_HAVE_HLE 0
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +50,7 @@ static uint32_t g_every = 120;
  * functions every few seconds.  The VAs are identical on every platform, so
  * a report from an arm64 board maps straight onto the same translation units
  * as one taken on x86_64.  Diagnostics only. */
+#if MZ_PERF_HAVE_HLE
 extern uint32_t g_cur_func;
 
 #define MZ_PROF_CAP 8192
@@ -116,6 +131,9 @@ static void prof_start(void) {
     else
         g_prof_on = 0;
 }
+#else
+static void prof_start(void) {}
+#endif
 
 void mz_perf_init(void) {
     const char *v = getenv("MONTEZUMA_PERF");
