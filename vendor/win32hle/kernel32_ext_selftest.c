@@ -28,12 +28,12 @@ static uint32_t V_Create, V_Read, V_Write, V_Close, V_GAlloc, V_GLock, V_GFree,
 
 /* scratch guest memory (VAs, made in main) */
 static const char g_ini_host[] = "/tmp/win32hle_k32ext.ini";
-static uint32_t g_path, g_ini, g_sec, g_key, g_val, g_payload, g_readbuf, g_inibuf;
+static uint32_t g_path, g_ini, g_sec, g_key, g_val, g_val2, g_payload, g_readbuf, g_inibuf;
 static uint32_t g_io;     /* bytes read/written out-param */
 
 static int mem_eq;
 static uint32_t g_global_ptr;
-static int ini_ok;
+static int ini_ok, ini_update_ok, ini_legacy_ok;
 
 static void guest(void) {
     GUEST_PROLOGUE(ENTRY_VA);
@@ -79,6 +79,28 @@ static void guest(void) {
     RECOMP_ICALL(V_GetIni);
     ini_ok = strcmp((const char *)hle_ptr(g_inibuf), "1024") == 0;
 
+    /* A second write updates the key in place (no appended duplicate). */
+    PUSH32(esp, g_ini); PUSH32(esp, g_val2);
+    PUSH32(esp, g_key); PUSH32(esp, g_sec);
+    RECOMP_ICALL(V_WriteIni);
+    PUSH32(esp, g_ini); PUSH32(esp, 64);
+    PUSH32(esp, g_inibuf); PUSH32(esp, 0 /*default*/);
+    PUSH32(esp, g_key); PUSH32(esp, g_sec);
+    RECOMP_ICALL(V_GetIni);
+    ini_update_ok = strcmp((const char *)hle_ptr(g_inibuf), "2048") == 0;
+
+    eax = 0;
+}
+
+/* Read-only guest used to check that a profile written by an older build
+ * (duplicate keys appended) yields the most recent value. */
+static void guest_read_ini(void) {
+    GUEST_PROLOGUE(ENTRY_VA);
+    PUSH32(esp, g_ini); PUSH32(esp, 64);
+    PUSH32(esp, g_inibuf); PUSH32(esp, 0 /*default*/);
+    PUSH32(esp, g_key); PUSH32(esp, g_sec);
+    RECOMP_ICALL(V_GetIni);
+    ini_legacy_ok = strcmp((const char *)hle_ptr(g_inibuf), "2048") == 0;
     eax = 0;
 }
 
@@ -90,6 +112,7 @@ int main(void) {
     static const uint8_t payload[16] = { 1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16 };
     g_path = hle_guest_strdup("/tmp/win32hle_k32ext.dat"), g_ini = hle_guest_strdup(g_ini_host);
     g_sec = hle_guest_strdup("video"), g_key = hle_guest_strdup("width"), g_val = hle_guest_strdup("1024");
+    g_val2 = hle_guest_strdup("2048");
     g_payload = hle_va(hle_alloc(16)), memcpy(hle_ptr(g_payload), payload, 16);
     g_readbuf = hle_va(hle_alloc(16)), g_inibuf = hle_va(hle_alloc(64)), g_io = hle_va(hle_alloc(4));
     win32hle_register(win32hle_kernel32);
@@ -113,6 +136,20 @@ int main(void) {
     ok("file write then read round-trips", mem_eq);
     ok("GlobalAlloc/Lock write-through",    g_global_ptr);
     ok(".ini write then read round-trips",  ini_ok);
+    ok(".ini write updates a key in place", ini_update_ok);
+    {
+        FILE *f = fopen(g_ini_host, "r");
+        char line[256];
+        int lines = 0;
+        while (f && fgets(line, sizeof line, f)) lines++;
+        if (f) fclose(f);
+        printf("[selftest] ini lines after two writes: %d\n", lines);
+        ok(".ini duplicate keys are not appended", lines == 2);
+        f = fopen(g_ini_host, "w");
+        if (f) { fputs("[video]\nwidth=1024\n[video]\nwidth=2048\n", f); fclose(f); }
+        mach_enter(); guest_read_ini(); mach_leave();
+        ok("legacy duplicate .ini reads the last value", ini_legacy_ok);
+    }
 
     /* A mod's overlay: its file read instead of the game's, the game's where
      * it has none, writes into the overlay (the game's file copied first when

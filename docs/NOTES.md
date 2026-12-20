@@ -126,6 +126,7 @@ un4seen 确实有 Linux 版 BASS（`libbass.so`），但对这个移植没有帮
 |---|---|
 | `HLE_D3D8TRACE=1` | 每个 D3D8 方法名与参数 |
 | `HLE_FILETRACE=1` | guest 每次开文件，以及它被解析到哪里 |
+| `HLE_INI_STATS=1` | `.ini` 读取次数与扫描行数（排查旧档重复键导致的逐帧开销） |
 | `HLE_CURSORTRACE=1` | 光标相关 API 与设备光标设置 |
 | `HLE_MSGTRACE=1` | 窗口消息 |
 | `BASS_TRACE=1` / `BASS_DUMP=out.wav` | 音频加载/播放；混音输出写成 wav |
@@ -167,3 +168,24 @@ un4seen 确实有 Linux 版 BASS（`libbass.so`），但对这个移植没有帮
   `recomp_dispatch_count`（重新生成会重置硬编码的计数）。
 - `RET(v, argc)` 的 `argc` **含 this**；少算一个参数会多弹 4 字节，破坏 guest 栈。
   用 `-DMONTEZUMA_RET_CHECK=ON` 可以立刻定位到出问题的 shim。
+
+## INI profile 写入（教程标记）
+
+- `kernel32_ext.c` 的 `WritePrivateProfileStringA` 以前只会追加 `[sec]\nkey=value`，
+  与原 Win32 的“就地更新”语义不同；配合读取永远取第一个匹配，游戏在关卡切换时
+  反复写入的教程标记（`Settings.ini` 的 `[QuestTut]`）会一直读到初始值 0，已看过的
+  教程仍会在后续关卡（例如第 5 大关重复出现 1-1 前置教程）弹出。
+- 现在写入会更新首个匹配并删除后续重复键，读取在旧档里取**最后**一个匹配，
+  因而旧设备上已经写成 1 的标记会被正确读回，新写入的文件不再膨胀。
+  `vendor/win32hle/kernel32_ext_selftest.c` 覆盖“更新不追加”与“旧档重复键读最后值”。
+- 诊断：`HLE_INI_STATS=1` 在退出时打印读取次数和扫描行数；旧档含有上千行重复键时，
+  逐帧读取多个教程标记会有明显开销，写入一次后文件被压缩可以顺带改善这一点。
+
+## 5-1（l30.lvl）性能观察
+
+- 用 `l30.lvl` 替换 `l1.lvl` 本地复测：开场文字/教程窗体阶段每帧约 780 个三角形，
+  几乎全部来自字体图集（`100705C0` / `10068BE0`）的字形绘制，帧时间 42–45 ms；
+  这不是 Vulkan cache-miss（`miss=0 cpu=0 shaders=4`），后端耗时仅约 1 ms/帧，
+  瓶颈在 guest 逐字形生成绘制命令。关闭该窗体后回到约 100 draw/帧、7–8 ms/帧。
+- 早期关卡约 24 draw/帧，5-1 稳态约 100 draw/帧（关卡内容更多），在 iOS 这类
+  弱设备上会更明显；不属于本轮引入的回归，若要优化应针对文字批处理而非渲染后端。
