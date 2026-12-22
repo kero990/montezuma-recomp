@@ -520,6 +520,7 @@ static int ctx_init(mz_vk_ctx_t *c, char *err, size_t errlen) {
      * instance creation if a surface is ever attached.  Enable whichever of
      * the Vulkan 1.0 surface extensions the loader offers (harmless extras:
      * headless is only present on software stacks and used for tests). */
+    uint32_t nu = 0;
     {
         PFN_vkEnumerateInstanceExtensionProperties pEnum =
             (PFN_vkEnumerateInstanceExtensionProperties)g_gipa(NULL, "vkEnumerateInstanceExtensionProperties");
@@ -530,7 +531,7 @@ static int ctx_init(mz_vk_ctx_t *c, char *err, size_t errlen) {
             "VK_EXT_headless_surface"
         };
         const char *use[9];
-        uint32_t nu = 0, j;
+        uint32_t j;
         if (pEnum) {
             uint32_t ne = 0;
             VkExtensionProperties *ep;
@@ -550,6 +551,17 @@ static int ctx_init(mz_vk_ctx_t *c, char *err, size_t errlen) {
         ici.ppEnabledExtensionNames = nu ? use : NULL;
     }
     r = c->a.vkCreateInstance(&ici, NULL, &c->inst);
+    if (r != VK_SUCCESS && nu) {
+        /* Some loaders advertise surface extensions that the installed ICD
+         * does not implement (observed on arm64 Linux: SDL reports
+         * "Installed Vulkan doesn't implement the VK_KHR_surface extension"
+         * and vkCreateInstance returns -9).  Offscreen rendering needs no
+         * surface at all, so retry with a core-only instance before giving
+         * up and dropping to the CPU rasteriser. */
+        ici.enabledExtensionCount = 0;
+        ici.ppEnabledExtensionNames = NULL;
+        r = c->a.vkCreateInstance(&ici, NULL, &c->inst);
+    }
     if (r != VK_SUCCESS) {
         snprintf(err, errlen, "vkCreateInstance failed (%d)", (int)r);
         return -1;
@@ -616,6 +628,19 @@ static int ctx_init(mz_vk_ctx_t *c, char *err, size_t errlen) {
     c->a.vkGetPhysicalDeviceProperties(c->pd, &c->pdprops);
     c->a.vkGetPhysicalDeviceMemoryProperties(c->pd, &c->mp);
     snprintf(c->devname, sizeof c->devname, "%s", c->pdprops.deviceName);
+    /* Print the physical device once: deviceType=CPU means a software
+     * rasteriser (llvmpipe/lavapipe/SwiftShader), which is the single most
+     * common cause of very low frame rates on arm64 boards. */
+    {
+        static const char *dt[] = {"OTHER", "INTEGRATED_GPU", "DISCRETE_GPU",
+                                   "VIRTUAL_GPU", "CPU"};
+        uint32_t t = c->pdprops.deviceType;
+        fprintf(stderr, "[vk] device: %s | type=%s | api=%u.%u.%u\n",
+                c->devname, t < sizeof dt / sizeof dt[0] ? dt[t] : "?",
+                (unsigned)VK_VERSION_MAJOR(c->pdprops.apiVersion),
+                (unsigned)VK_VERSION_MINOR(c->pdprops.apiVersion),
+                (unsigned)VK_VERSION_PATCH(c->pdprops.apiVersion));
+    }
 
     {
         uint32_t ne = 0, k;

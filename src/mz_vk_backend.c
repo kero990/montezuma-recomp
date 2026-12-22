@@ -785,6 +785,10 @@ static void try_present(uint32_t w, uint32_t h) {
         }
         return;
     }
+    /* A plain fallback window (hle_screen_open dropped SDL_WINDOW_VULKAN) has
+     * an SDL renderer presenting the readback frame; do not also try to build
+     * a Vulkan surface on it, or the two presenters fight over the window. */
+    if (hle_screen_gl != 2) return;
     {
         SDL_Window *win = hle_screen_sdl_window();
         VkSurfaceKHR surf = NULL;

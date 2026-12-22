@@ -113,11 +113,13 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[stage] after log init\n");
     fprintf(stderr, "[montezuma] version %s\n", MONTEZUMA_VERSION);
 
-    /* Mobile: the CPU rasteriser cannot drive a phone in real time, so the
-     * Vulkan 1.0 backend (built by default on Android) is the default there.
-     * An explicit MONTEZUMA_RENDER_BACKEND / MONTEZUMA_GL still wins, and a
-     * missing Vulkan device falls back to the CPU rasteriser as on desktop. */
-#if defined(__ANDROID__) || defined(MZ_IOS)
+    /* Mobile and arm64 desktop: the CPU rasteriser cannot keep up on these
+     * machines (aarch64 boards were measured at 1-5 fps with the default
+     * backend), so use the Vulkan 1.0 backend by default there.  An explicit
+     * MONTEZUMA_RENDER_BACKEND / MONTEZUMA_GL still wins, and a missing or
+     * broken Vulkan device falls back to the CPU rasteriser as before. */
+#if defined(__ANDROID__) || defined(MZ_IOS) || \
+    (defined(__linux__) && (defined(__aarch64__) || defined(__arm__)))
     if (!getenv("MONTEZUMA_RENDER_BACKEND") && !getenv("MONTEZUMA_GL"))
         setenv("MONTEZUMA_RENDER_BACKEND", "vk", 0);
 #endif
@@ -200,7 +202,10 @@ int main(int argc, char **argv) {
          * on phones, the game ran headless and the screen stayed black while
          * the music played.  iOS is not __linux__ and never hits this. */
 #if defined(__linux__) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__) && !defined(MZ_IOS)
-        if (!vd && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY"))
+        /* An explicit MONTEZUMA_WINDOW=1 wins: let SDL try and report the real
+         * error instead of silently running headless with only audio. */
+        if (!vd && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")
+            && !(wenv && !strcmp(wenv, "1")))
             want_window = 0;                 /* nothing to open the window on */
 #endif
         if (want_window) {

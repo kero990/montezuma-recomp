@@ -585,9 +585,10 @@ static void scripted_input(uint32_t frame) {
     }
 }
 
-/* MONTEZUMA_DRAWSTAT=1 + MONTEZUMA_DSTAT_AT=<frame>: how many triangles each
- * texture receives in one frame. A 2D screen should submit a few hundred quads
- * per texture; thousands means something is being re-drawn. */
+/* MONTEZUMA_DRAWSTAT=1 + MONTEZUMA_DSTAT_AT=<frame> or DSTAT_EVERY=<N>:
+ * how many triangles/calls each texture receives in one frame. A 2D screen
+ * should submit a few hundred quads per texture; thousands means something is
+ * being re-drawn. DSTAT_EVERY is the periodic form for catching a slow build-up. */
 #define DSTAT_MAX 24
 static struct { uint32_t tex, tris, calls; } g_dstat[DSTAT_MAX];
 static int g_dstat_n;
@@ -627,19 +628,33 @@ static void publish_frame(void) {
     }
     if (!g_fb_va) return;
     {
-        static int on = -1; static uint32_t at;
+        /* MONTEZUMA_DRAWSTAT=1 + DSTAT_AT=<frame> dumps one frame; + DSTAT_EVERY=N
+         * dumps every N frames.  The periodic form is what lets a single run
+         * show how draw calls grow from the menu into a level (no need to hit
+         * an exact frame number, which shifts with load timing). */
+        static int on = -1; static uint32_t at, every;
         if (on < 0) {
             on = getenv("MONTEZUMA_DRAWSTAT") != NULL;
             const char *e = getenv("MONTEZUMA_DSTAT_AT");
             at = e ? (uint32_t)atoi(e) : 0;
+            e = getenv("MONTEZUMA_DSTAT_EVERY");
+            every = e ? (uint32_t)atoi(e) : 0;
         }
-        if (on && at && nframe == at) {
-            fprintf(stderr, "[drawstat] frame %u: %d textures\n", nframe, g_dstat_n);
+        int dump = on && ((at && nframe == at) ||
+                          (every && (nframe % every) == 0));
+        if (dump) {
+            uint32_t total_calls = 0, total_tris = 0;
+            for (int i = 0; i < g_dstat_n; i++) {
+                total_calls += g_dstat[i].calls;
+                total_tris  += g_dstat[i].tris;
+            }
+            fprintf(stderr, "[drawstat] frame %u: %d textures calls=%u tris=%u\n",
+                    nframe, g_dstat_n, total_calls, total_tris);
             for (int i = 0; i < g_dstat_n; i++)
                 fprintf(stderr, "[drawstat]   tex=%08X tris=%u calls=%u\n",
                         g_dstat[i].tex, g_dstat[i].tris, g_dstat[i].calls);
         }
-        if (nframe <= at || on) g_dstat_n = 0;
+        g_dstat_n = 0;   /* per-frame counters: reset after every publish */
     }
     scripted_input(nframe);
     /* MONTEZUMA_FPS=1 prints a throughput line every 300 frames. The software

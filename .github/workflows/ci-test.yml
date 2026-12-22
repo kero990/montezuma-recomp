@@ -1,0 +1,291 @@
+# =============================================================================
+# ci-test.yml - throwaway test builds for on-device debugging
+# =============================================================================
+# Unlike ci.yml this workflow NEVER publishes a GitHub Release.  It builds only
+# what you ask for and pushes the artifact to bashupload.app (24h, multi-download),
+# with the URL written to the run's job summary. bashupload gives a fresh random
+# URL each time, so there is no stale-cache problem like WebDAV + recycle bin.
+#
+# Trigger manually: Actions -> ci-test -> Run workflow -> pick a platform.
+# The generated tree still comes from WebDAV (read-only via tools/ci_deps.sh);
+# that path has no same-name replacement, so it is unaffected.
+# =============================================================================
+name: ci-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Which platform to build'
+        required: true
+        default: 'linux-arm64'
+        type: choice
+        options:
+          - linux-arm64
+          - linux-x64
+          - linux-both
+          - android
+          - ios
+          - all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore generated sources from cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: src/game/recomp/gen
+          key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
+      - name: Fetch generated sources (WebDAV)
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
+          WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
+        run: bash tools/ci_deps.sh
+      - name: Save generated sources to cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: src/game/recomp/gen
+          key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
+
+  linux:
+    needs: deps
+    if: contains(fromJSON('["linux-arm64","linux-x64","linux-both","all"]'), inputs.platform)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            asset: montezuma-linux-arm64.tar.gz
+            enabled: ${{ contains(fromJSON('["linux-arm64","linux-both","all"]'), inputs.platform) }}
+          - arch: x64
+            asset: montezuma-linux-x86_64.tar.gz
+            enabled: ${{ contains(fromJSON('["linux-x64","linux-both","all"]'), inputs.platform) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore generated sources
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: src/game/recomp/gen
+          key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
+      - name: Fetch generated sources (WebDAV) if cache missed
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
+          WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
+        run: bash tools/ci_deps.sh
+      - name: Bring the generated tree up to date with the port patches
+        if: matrix.enabled
+        run: |
+          python3 tools/patch_eh.py --gen src/game/recomp/gen/split
+          python3 tools/patch_dispatch.py --gen src/game/recomp/gen
+      - name: "Build on Debian 10 (gcc 8.3, glibc 2.28 baseline)"
+        if: matrix.enabled
+        run: |
+          mkdir -p dist-linux
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -v "$GITHUB_WORKSPACE/dist-linux:/out" \
+            debian:10 bash /work/tools/build_linux_glibc228.sh \
+              --arch ${{ matrix.arch }} --src /work --out /out --jobs 2
+      - name: Upload to bashupload.app
+        if: matrix.enabled
+        run: |
+          set -eu
+          f="dist-linux/${{ matrix.asset }}"
+          test -s "$f"
+          sha256sum "$f"
+          url=$(curl --fail --silent --show-error \
+            -H "X-Expiration-Seconds: 86400" \
+            https://bashupload.app -T "$f")
+          printf '%s\n' "$url"
+          {
+            echo "### linux-${{ matrix.arch }} test build"
+            echo "SHA256: \`$(sha256sum "$f" | cut -d' ' -f1)\`"
+            echo "URL (valid 24h, re-downloadable):"
+            echo '```'
+            echo "$url"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  android:
+    needs: deps
+    if: contains(fromJSON('["android","all"]'), inputs.platform)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      MONTEZUMA_GH_MIRROR: ""
+      NDK_DIR: ${{ github.workspace }}/android-ndk-r27c
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore generated sources
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: src/game/recomp/gen
+          key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
+      - name: Fetch generated sources (WebDAV) if cache missed
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
+          WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
+        run: bash tools/ci_deps.sh
+      - name: Bring the generated tree up to date with the port patches
+        run: |
+          python3 tools/patch_eh.py --gen src/game/recomp/gen/split
+          python3 tools/patch_dispatch.py --gen src/game/recomp/gen
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER=$(command -v sdkmanager)
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0"
+      - name: Cache NDK r27c
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.NDK_DIR }}
+          key: ndk-r27c-linux
+      - name: Install NDK r27c
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fL --retry 3 -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          unzip -q /tmp/ndk.zip -d "$(dirname "$NDK_DIR")"
+      - name: Cache SDL stack
+        id: sdl-cache
+        uses: actions/cache@v4
+        with:
+          path: build/android-deps/prefix
+          key: sdl-android-2.30.11-2.22.0-2.13.3-${{ hashFiles('tools/build_sdl_android.sh') }}
+      - name: Build SDL stack
+        run: bash tools/build_sdl_android.sh --ndk "$NDK_DIR" --prefix "$PWD/build/android-deps/prefix" -j2
+      - name: Version from ref
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then V="${GITHUB_REF_NAME#v}"; else V="0.1.3-pre.test"; fi
+          echo "MONTEZUMA_VERSION=$V" >> "$GITHUB_ENV"
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --unshallow --tags --quiet || true
+          fi
+          echo "MONTEZUMA_VERSION_CODE=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+      - name: Build debug APK
+        run: |
+          bash tools/build_android.sh -j2 \
+            --ndk "$NDK_DIR" \
+            --sdl-dir "$PWD/build/android-deps/prefix"
+          f=$(find platform/android/app/build/outputs/apk/debug -name '*.apk' | head -n 1)
+          test -s "$f"
+          cp "$f" Montezuma-android-test.apk
+      - name: Upload to bashupload.app
+        run: |
+          set -eu
+          f=Montezuma-android-test.apk
+          url=$(curl --fail --silent --show-error \
+            -H "X-Expiration-Seconds: 86400" \
+            https://bashupload.app -T "$f")
+          printf '%s\n' "$url"
+          {
+            echo "### android arm64 test build"
+            echo "SHA256: \`$(sha256sum "$f" | cut -d' ' -f1)\`"
+            echo "URL (valid 24h, re-downloadable):"
+            echo '```'
+            echo "$url"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  ios:
+    needs: deps
+    if: contains(fromJSON('["ios","all"]'), inputs.platform)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      MONTEZUMA_GH_MIRROR: ""
+      IOS_MIN: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore generated sources
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: src/game/recomp/gen
+          key: mz-deps-${{ hashFiles('src/game/recomp/gen/MANIFEST.sha256') }}
+      - name: Fetch generated sources (WebDAV) if cache missed
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
+          WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
+        run: bash tools/ci_deps.sh
+      - name: Bring the generated tree up to date with the port patches
+        run: |
+          python3 tools/patch_eh.py --gen src/game/recomp/gen/split
+          python3 tools/patch_dispatch.py --gen src/game/recomp/gen
+      - name: Build SDL stack for iOS
+        run: bash tools/build_sdl_ios.sh --prefix "$PWD/build/ios-deps/prefix" -j2
+      - name: Fetch MoltenVK
+        run: |
+          curl -fL --retry 3 -o /tmp/MoltenVK-ios.tar \
+            https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar
+          tar -xf /tmp/MoltenVK-ios.tar -C "$PWD"
+      - name: Version from ref
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then V="${GITHUB_REF_NAME#v}"; else V="0.1.3-pre.test"; fi
+          echo "MONTEZUMA_VERSION=$V" >> "$GITHUB_ENV"
+          echo "MONTEZUMA_VERSION_CODE=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+      - name: Configure
+        run: |
+          cmake -S . -B build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DMONTEZUMA_VERSION="$MONTEZUMA_VERSION" \
+            -DMONTEZUMA_SDL2_DIR="$PWD/build/ios-deps/prefix" \
+            -DMONTEZUMA_VK=ON \
+            -DMZ_VK_INCLUDE="$PWD/MoltenVK/MoltenVK/include" \
+            -DMONTEZUMA_VK_LIB="$PWD/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
+      - name: Build unsigned app and package .ipa
+        run: |
+          cmake --build build-ios --config Release -- \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+          APP=$(find build-ios -maxdepth 3 -name 'montezuma.app' -type d | head -n 1)
+          test -n "$APP"
+          rm -rf Payload && mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry Montezuma-ios-test.ipa Payload
+      - name: Upload to bashupload.app
+        run: |
+          set -eu
+          f=Montezuma-ios-test.ipa
+          url=$(curl --fail --silent --show-error \
+            -H "X-Expiration-Seconds: 86400" \
+            https://bashupload.app -T "$f")
+          printf '%s\n' "$url"
+          {
+            echo "### ios unsigned test build"
+            echo "SHA256: \`$(sha256sum "$f" | cut -d' ' -f1)\`"
+            echo "URL (valid 24h, re-downloadable):"
+            echo '```'
+            echo "$url"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

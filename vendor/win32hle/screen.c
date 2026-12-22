@@ -204,7 +204,7 @@ static uint32_t scan_of(SDL_Scancode s) {
 
 /* window points -> game pixels, clamped to the picture */
 static void to_game(int x, int y, int *gx, int *gy) {
-    int w = g_src_w, h = g_src_h, bpp, pw, ph, ww, wh;
+    int w = g_src_w, h = g_src_h, bpp, pw = 0, ph = 0, ww = 0, wh = 0;
     if (w <= 0 || h <= 0) hle_dd_mode(&w, &h, &bpp);
     if (g_ren && g_win) {                                /* HiDPI: the renderer counts pixels, events points */
         SDL_GetRendererOutputSize(g_ren, &pw, &ph);
@@ -222,6 +222,9 @@ static void to_game(int x, int y, int *gx, int *gy) {
             SDL_GL_GetDrawableSize(g_win, &pw, &ph);
         }
         SDL_GetWindowSize(g_win, &ww, &wh);
+        /* A plain window with no Vulkan surface makes SDL_Vulkan_GetDrawableSize
+         * fail; the window size is then the only usable pixel space. */
+        if (pw <= 0 || ph <= 0) { pw = ww; ph = wh; }
         if (ww > 0 && wh > 0) {
             x = (int)((long long)x * pw / ww);
             y = (int)((long long)y * ph / wh);
@@ -1176,10 +1179,37 @@ int hle_screen_open(const char *title, int fullscreen, int headless) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
     int ww, wh;
     window_size(&ww, &wh);
-    g_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh,
-                             SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0)
-                             | (hle_screen_gl == 2 ? SDL_WINDOW_VULKAN : hle_screen_gl ? SDL_WINDOW_OPENGL : 0));
-    if (!g_win) { fprintf(stderr, "[screen] window: %s\n", SDL_GetError()); return -1; }
+    {
+        Uint32 base_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
+                          | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+        int want_vulkan = (hle_screen_gl == 2);
+        Uint32 flags = base_flags | (want_vulkan ? SDL_WINDOW_VULKAN
+                                                 : hle_screen_gl ? SDL_WINDOW_OPENGL : 0);
+        g_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ww, wh, flags);
+        if (!g_win && want_vulkan) {
+            /* Some SDL2 builds (notably custom toolchain builds on Linux)
+             * refuse SDL_WINDOW_VULKAN even when the game links against
+             * SDL_Vulkan_CreateSurface.  Without a fallback the open fails,
+             * main.c prints "continuing headless" and the game runs with
+             * audio but no window.  A plain window still works: Vulkan keeps
+             * rendering offscreen and the presenter copies frames into it. */
+            char err[256];
+            snprintf(err, sizeof err, "%s", SDL_GetError());
+            fprintf(stderr, "[screen] Vulkan window failed: %s; retrying plain window\n", err);
+            g_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                     ww, wh, base_flags);
+            if (g_win) {
+                /* No SDL renderer exists in GL/Vulkan mode, so a failed Vulkan
+                 * surface would leave even a plain window black.  Switch back
+                 * to the SDL renderer: the Vulkan backend then draws offscreen
+                 * and its readback frame is copied into the guest framebuffer
+                 * that this renderer presents. */
+                hle_screen_gl = 0;
+                fprintf(stderr, "[screen] Vulkan surface unavailable; using SDL renderer readback present\n");
+            }
+        }
+        if (!g_win) { fprintf(stderr, "[screen] window: %s\n", SDL_GetError()); return -1; }
+    }
 #if defined(__ANDROID__) || defined(MZ_IOS)
     /* SDLActivity starts with its non-fullscreen window style (status bar and
      * navigation bar visible).  SDL_WINDOW_FULLSCREEN_DESKTOP maps to

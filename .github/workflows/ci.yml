@@ -12,6 +12,10 @@
 #            Android APK, iOS unsigned .ipa) as a GitHub Release; tags with a
 #            suffix (v0.1.3-pre.1) are marked pre-release
 #
+# Triggers: tag pushes (v*) and manual workflow_dispatch only. Plain commits to
+# main/master do not build, so development can iterate freely; see ci-test.yml
+# for throwaway builds uploaded to bashupload instead of a Release.
+#
 # The generated recompiled tree (src/game/recomp/gen) is not distributed with
 # the repository: it is a copyrighted derivative of the game. The `deps` job
 # downloads it from WebDAV (secrets WEBDAV_URL / WEBDAV_USER / WEBDAV_PASS,
@@ -26,8 +30,11 @@
 name: ci
 
 on:
+  # Pushes to main/master no longer trigger CI: development iterates on main
+  # freely, and a Release is only produced when a v* tag is pushed (or when
+  # someone runs the workflow manually). This keeps the "one commit != one
+  # release" workflow sane while tag builds remain fully automatic.
   push:
-    branches: [main, master]
     tags: ['v*']
   workflow_dispatch:
 
