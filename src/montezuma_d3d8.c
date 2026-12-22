@@ -589,7 +589,7 @@ static void scripted_input(uint32_t frame) {
  * how many triangles/calls each texture receives in one frame. A 2D screen
  * should submit a few hundred quads per texture; thousands means something is
  * being re-drawn. DSTAT_EVERY is the periodic form for catching a slow build-up. */
-#define DSTAT_MAX 24
+#define DSTAT_MAX 256   /* textrack shows ~108 live textures; 24 silently dropped most draws */
 static struct { uint32_t tex, tris, calls; } g_dstat[DSTAT_MAX];
 static int g_dstat_n;
 static void dstat_add(uint32_t tex, uint32_t tris) {
@@ -650,9 +650,21 @@ static void publish_frame(void) {
             }
             fprintf(stderr, "[drawstat] frame %u: %d textures calls=%u tris=%u\n",
                     nframe, g_dstat_n, total_calls, total_tris);
-            for (int i = 0; i < g_dstat_n; i++)
+            /* Show the top 16 textures by triangle load so the log stays
+             * readable with a full-size table.  Selection sort on a small
+             * struct; never writes past g_dstat_n. */
+            int emitted = 0;
+            while (emitted < 16) {
+                int best = -1;
+                for (int i = 0; i < g_dstat_n; i++)
+                    if (g_dstat[i].tris && (best < 0 || g_dstat[i].tris > g_dstat[best].tris))
+                        best = i;
+                if (best < 0) break;
                 fprintf(stderr, "[drawstat]   tex=%08X tris=%u calls=%u\n",
-                        g_dstat[i].tex, g_dstat[i].tris, g_dstat[i].calls);
+                        g_dstat[best].tex, g_dstat[best].tris, g_dstat[best].calls);
+                g_dstat[best].tris = 0;   /* mark consumed; totals already summed */
+                emitted++;
+            }
         }
         g_dstat_n = 0;   /* per-frame counters: reset after every publish */
     }
