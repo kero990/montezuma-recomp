@@ -1,8 +1,9 @@
 #!/bin/sh
 # Run the recompiled Treasures of Montezuma (Linux x86_64 / arm64 desktop build).
 # Copied next to the binary as run-game.sh by CI.
-# Runtime deps: SDL2 (libsdl2-2.0-0) and a Vulkan 1.0 loader (libvulkan1) with
-# a working driver; without Vulkan it falls back to the CPU rasteriser.
+# Runtime deps: SDL2/SDL2_ttf are bundled in ./lib with $ORIGIN/lib rpath, so
+# no system SDL2 install is needed. A Vulkan 1.0 loader (libvulkan1) with a
+# working driver is optional; without Vulkan it falls back to the CPU rasteriser.
 #
 # The package carries NO game data (copyrighted, and the game is large).  The
 # game files are imported by the user: point this script at the folder that

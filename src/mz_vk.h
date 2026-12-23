@@ -54,6 +54,12 @@ typedef struct {
     uint8_t src_blend;      /* VkBlendFactor, used when blend_enable */
     uint8_t dst_blend;      /* VkBlendFactor */
     uint8_t pad;
+    /* Depth state (D3D8 ZENABLE / ZWRITEENABLE / ZFUNC).  All-zero keeps the
+     * original r16 behaviour: depth test off, no depth writes. */
+    uint8_t depth_test;     /* 0 = off (ALWAYS), 1 = depth test enabled */
+    uint8_t depth_write;    /* 0 = off, 1 = write passing fragments */
+    uint8_t depth_compare;  /* VkCompareOp (0=NEVER .. 7=ALWAYS) */
+    uint8_t pad2;
 } mz_vk_pipe_t;
 
 typedef struct {

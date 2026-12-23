@@ -1012,6 +1012,18 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
             pipe.src_blend = blend_factor(cmd->st.srcblend);
             pipe.dst_blend = blend_factor(cmd->st.dstblend);
         }
+        {   /* D3D8 Z state: ZENABLE defaults TRUE (1), ZFUNC 1..8 (D3DCMP_*)
+             * maps directly to VkCompareOp 0..7.  This is what keeps VSF modal
+             * panels in front of the board HUD that shares their screen area. */
+            static int noz = -1;
+            if (noz < 0) noz = getenv("MONTEZUMA_NOZTEST") != NULL;
+            if (!noz) {
+                uint32_t cmp = cmd->st.zfunc ? cmd->st.zfunc : 4;   /* LESSEQUAL */
+                pipe.depth_test = cmd->st.zenable ? 1 : 0;
+                pipe.depth_write = (cmd->st.zenable && cmd->st.zwrite) ? 1 : 0;
+                pipe.depth_compare = (uint8_t)(cmp - 1);
+            }
+        }
         if (drawlog_on()) {
             static unsigned long dbg_n;
             fprintf(stderr, "[draw] %lu f=%u fvf=%08x stride=%u tex=%08x %ux%u tk=%016llx prog=%016llx blend=%d\n",

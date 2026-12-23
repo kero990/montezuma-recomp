@@ -134,7 +134,13 @@ jobs:
           maxgl=$(readelf -V "$bin" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)
           echo "max required glibc symbol version: $maxgl"
           test "$(printf '%s\n%s\n' "$maxgl" 2.28 | sort -V | tail -n 1)" = "2.28"
-          readelf -d "$bin" | grep NEEDED
+          readelf -d "$bin" | grep -E 'NEEDED|RPATH|RUNPATH'
+          readelf -d "$bin" | grep -q 'RPATH.*\$ORIGIN/lib'
+          libdir=$(dirname "$bin")/lib
+          test -d "$libdir"
+          ls -la "$libdir"
+          ls "$libdir" | grep -q '^libSDL2-2.0.so.0$'
+          ls "$libdir" | grep -q '^libSDL2_ttf-2.0.so.0$'
       - name: Vulkan offscreen test (lavapipe, x86_64)
         if: matrix.arch == 'x64'
         run: |
@@ -367,7 +373,7 @@ jobs:
 
             - `Montezuma-android-arm64-debug.apk` — Android arm64-v8a，debug 签名，可直接安装。APK **不含游戏数据**：首次启动会弹出文件夹选择器，请选择包含 `TheTreasuresofMontezuma.exe` 的文件夹（Data、Music、bass.dll 与它同目录），应用会把它复制到自己的私有目录；也可以提前用 `adb push` 放到 `Android/data/org.montezuma.recomp/files/game/`。
             - `Montezuma-ios-unsigned.ipa` — iOS arm64 未签名 `.ipa`（`Payload/montezuma.app/`），**不含游戏数据**。**巨魔（TrollStore）设备**：把 ipa 传到设备（AirDrop / 文件 App / `adb` 无关，用 iTunes/Finder 或局域网传输均可）后用 TrollStore 打开即可安装（TrollStore 会在设备上自动伪签名，无需 Mac）；也可用 AltStore / Sideloadly 等自签工具安装。首次启动前/后通过“文件”App 或 Finder 文件共享把游戏文件放进本应用的 Documents（`Documents/`、`Documents/game/` 或 `Documents/<文件夹>/`）后启动。
-            - `montezuma-linux-x86_64.tar.gz` / `montezuma-linux-arm64.tar.gz` — Linux 桌面版（x86_64 与 arm64 双架构，`montezuma` + `run-game.sh`，**不含游戏数据**）：`./run-game.sh <游戏目录>`（目录内含 TheTreasuresofMontezuma.exe、Data/、Music/、bass.dll）。在 Debian 10（gcc 8.3 / glibc 2.28）上构建，要求 glibc ≥ 2.28；运行需要 SDL2（libsdl2-2.0-0、libsdl2-ttf-2.0-0）与 Vulkan 1.0 loader（libvulkan1，缺失时回退 CPU 光栅化）。
+            - `montezuma-linux-x86_64.tar.gz` / `montezuma-linux-arm64.tar.gz` — Linux 桌面版（x86_64 与 arm64 双架构，`montezuma` + `run-game.sh` + `lib/`，**不含游戏数据**）：`./run-game.sh <游戏目录>`（目录内含 TheTreasuresofMontezuma.exe、Data/、Music/、bass.dll）。在 Debian 10（gcc 8.3 / glibc 2.28）上构建，要求 glibc ≥ 2.28；`lib/` 已自带 SDL2 / SDL2_ttf 及其依赖并配置 `$ORIGIN/lib` rpath，无需额外安装 SDL2；Vulkan 1.0 loader（libvulkan1）可选，缺失时回退 CPU 光栅化。
             - `SHA256SUMS.txt` — 以上文件的校验和。
 
             仓库与所有产物均不含任何游戏文件，请自备合法持有的原版游戏副本导入。

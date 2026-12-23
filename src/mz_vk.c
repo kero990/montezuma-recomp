@@ -199,6 +199,9 @@ typedef struct {
     VkImage img;
     VkDeviceMemory mem;
     VkImageView view;
+    VkImage depth_img;
+    VkDeviceMemory depth_mem;
+    VkImageView depth_view;
     VkFramebuffer fb;
     uint64_t used;
 } mz_vk_target_t;
@@ -716,44 +719,61 @@ static int ctx_init(mz_vk_ctx_t *c, char *err, size_t errlen) {
             VKFAIL("vkCreateFence failed");
     }
 
-    /* ---- render pass: clear, store, hand over as TRANSFER_SRC ---- */
+    /* ---- render pass: clear colour + depth, store, hand over as TRANSFER_SRC ----
+     * D3D8's ZENABLE / ZWRITEENABLE / ZFUNC order VSF layers (Shop over Quest,
+     * dialogs over the board HUD), so every render target carries a D16 depth
+     * attachment alongside its RGBA8 colour attachment. */
     {
-        VkAttachmentDescription att;
-        VkAttachmentReference ref;
+        VkAttachmentDescription att[2];
+        VkAttachmentReference ref[2];
         VkSubpassDescription sp;
         VkSubpassDependency dep;
         VkRenderPassCreateInfo rpci;
 
-        memset(&att, 0, sizeof att);
-        att.format = VK_FORMAT_R8G8B8A8_UNORM;
-        att.samples = VK_SAMPLE_COUNT_1_BIT;
-        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        memset(att, 0, sizeof att);
+        att[0].format = VK_FORMAT_R8G8B8A8_UNORM;
+        att[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        att[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att[0].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
-        ref.attachment = 0;
-        ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att[1].format = VK_FORMAT_D16_UNORM;
+        att[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        att[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+        ref[0].attachment = 0;
+        ref[0].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ref[1].attachment = 1;
+        ref[1].layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
         memset(&sp, 0, sizeof sp);
         sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         sp.colorAttachmentCount = 1;
-        sp.pColorAttachments = &ref;
+        sp.pColorAttachments = &ref[0];
+        sp.pDepthStencilAttachment = &ref[1];
 
         memset(&dep, 0, sizeof dep);
         dep.srcSubpass = 0;
         dep.dstSubpass = VK_SUBPASS_EXTERNAL;
-        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                           VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         dep.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
         dep.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 
         memset(&rpci, 0, sizeof rpci);
         rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-        rpci.attachmentCount = 1;
-        rpci.pAttachments = &att;
+        rpci.attachmentCount = 2;
+        rpci.pAttachments = att;
         rpci.subpassCount = 1;
         rpci.pSubpasses = &sp;
         rpci.dependencyCount = 1;
@@ -763,9 +783,11 @@ static int ctx_init(mz_vk_ctx_t *c, char *err, size_t errlen) {
 
         /* Same attachment/subpass shape (pipelines stay compatible), but LOAD
          * instead of CLEAR: the target already holds this frame's triangles. */
-        att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        att.initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        rpci.pAttachments = &att;
+        att[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        att[0].initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        att[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        att[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        rpci.pAttachments = att;
         if (c->a.vkCreateRenderPass(c->dev, &rpci, NULL, &c->rp_load) != VK_SUCCESS)
             VKFAIL("vkCreateRenderPass (load) failed");
     }
@@ -870,6 +892,9 @@ static void ctx_destroy(mz_vk_ctx_t *c) {
         if (c->targets[i].view) a->vkDestroyImageView(c->dev, c->targets[i].view, NULL);
         if (c->targets[i].img) a->vkDestroyImage(c->dev, c->targets[i].img, NULL);
         if (c->targets[i].mem) a->vkFreeMemory(c->dev, c->targets[i].mem, NULL);
+        if (c->targets[i].depth_view) a->vkDestroyImageView(c->dev, c->targets[i].depth_view, NULL);
+        if (c->targets[i].depth_img) a->vkDestroyImage(c->dev, c->targets[i].depth_img, NULL);
+        if (c->targets[i].depth_mem) a->vkFreeMemory(c->dev, c->targets[i].depth_mem, NULL);
     }
     retired_free_all(c);
     for (i = 0; i < MZ_VK_MAX_TEX; ++i) {
@@ -1041,6 +1066,9 @@ static mz_vk_target_t *target_get(mz_vk_ctx_t *c, uint32_t w, uint32_t h,
         if (t->view) a->vkDestroyImageView(c->dev, t->view, NULL);
         if (t->img) a->vkDestroyImage(c->dev, t->img, NULL);
         if (t->mem) a->vkFreeMemory(c->dev, t->mem, NULL);
+        if (t->depth_view) a->vkDestroyImageView(c->dev, t->depth_view, NULL);
+        if (t->depth_img) a->vkDestroyImage(c->dev, t->depth_img, NULL);
+        if (t->depth_mem) a->vkFreeMemory(c->dev, t->depth_mem, NULL);
         memset(t, 0, sizeof *t);
     }
 
@@ -1093,17 +1121,52 @@ static mz_vk_target_t *target_get(mz_vk_ctx_t *c, uint32_t w, uint32_t h,
         *err = "vkCreateImageView (render target) failed";
         return NULL;
     }
-    memset(&fbi, 0, sizeof fbi);
-    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fbi.renderPass = c->rp;
-    fbi.attachmentCount = 1;
-    fbi.pAttachments = &t->view;
-    fbi.width = w;
-    fbi.height = h;
-    fbi.layers = 1;
-    if (a->vkCreateFramebuffer(c->dev, &fbi, NULL, &t->fb) != VK_SUCCESS) {
-        *err = "vkCreateFramebuffer failed";
+    /* Matching D16 depth attachment for D3D8 ZENABLE / ZFUNC layer ordering. */
+    ii.format = VK_FORMAT_D16_UNORM;
+    ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (a->vkCreateImage(c->dev, &ii, NULL, &t->depth_img) != VK_SUCCESS) {
+        *err = "vkCreateImage (depth target) failed";
         return NULL;
+    }
+    a->vkGetImageMemoryRequirements(c->dev, t->depth_img, &mr);
+    mt = pick_mem(&c->mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt == UINT32_MAX) {
+        *err = "no DEVICE_LOCAL memory for depth target";
+        return NULL;
+    }
+    memset(&ai, 0, sizeof ai);
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = mt;
+    if (a->vkAllocateMemory(c->dev, &ai, NULL, &t->depth_mem) != VK_SUCCESS) {
+        *err = "vkAllocateMemory (depth target) failed";
+        return NULL;
+    }
+    if (a->vkBindImageMemory(c->dev, t->depth_img, t->depth_mem, 0) != VK_SUCCESS) {
+        *err = "vkBindImageMemory (depth target) failed";
+        return NULL;
+    }
+    iv.image = t->depth_img;
+    iv.format = VK_FORMAT_D16_UNORM;
+    iv.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (a->vkCreateImageView(c->dev, &iv, NULL, &t->depth_view) != VK_SUCCESS) {
+        *err = "vkCreateImageView (depth target) failed";
+        return NULL;
+    }
+    {
+        VkImageView atts[2] = { t->view, t->depth_view };
+        memset(&fbi, 0, sizeof fbi);
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = c->rp;
+        fbi.attachmentCount = 2;
+        fbi.pAttachments = atts;
+        fbi.width = w;
+        fbi.height = h;
+        fbi.layers = 1;
+        if (a->vkCreateFramebuffer(c->dev, &fbi, NULL, &t->fb) != VK_SUCCESS) {
+            *err = "vkCreateFramebuffer failed";
+            return NULL;
+        }
     }
     t->w = w;
     t->h = h;
@@ -1125,6 +1188,7 @@ static VkPipeline pipe_get(mz_vk_ctx_t *c, const mz_vk_draw_t *d, uint64_t key,
     VkPipelineMultisampleStateCreateInfo ms;
     VkPipelineColorBlendAttachmentState cba;
     VkPipelineColorBlendStateCreateInfo cb;
+    VkPipelineDepthStencilStateCreateInfo dss;
     VkPipelineDynamicStateCreateInfo dyn;
     VkGraphicsPipelineCreateInfo gpci;
     VkDynamicState dynstates[2];
@@ -1236,6 +1300,20 @@ static VkPipeline pipe_get(mz_vk_ctx_t *c, const mz_vk_draw_t *d, uint64_t key,
     cb.attachmentCount = 1;
     cb.pAttachments = &cba;
 
+    memset(&dss, 0, sizeof dss);
+    dss.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    if (d->pipe) {
+        dss.depthTestEnable = d->pipe->depth_test ? VK_TRUE : VK_FALSE;
+        dss.depthWriteEnable = d->pipe->depth_write ? VK_TRUE : VK_FALSE;
+        dss.depthCompareOp = (VkCompareOp)d->pipe->depth_compare;
+    } else {
+        dss.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    }
+    dss.depthBoundsTestEnable = VK_FALSE;
+    dss.stencilTestEnable = VK_FALSE;
+    dss.minDepthBounds = 0.0f;
+    dss.maxDepthBounds = 1.0f;
+
     memset(&gpci, 0, sizeof gpci);
     gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     gpci.stageCount = 2;
@@ -1245,6 +1323,7 @@ static VkPipeline pipe_get(mz_vk_ctx_t *c, const mz_vk_draw_t *d, uint64_t key,
     gpci.pViewportState = &vps;
     gpci.pRasterizationState = &rs;
     gpci.pMultisampleState = &ms;
+    gpci.pDepthStencilState = &dss;
     gpci.pColorBlendState = &cb;
     gpci.pDynamicState = &dyn;
     gpci.layout = c->pl;
@@ -1517,6 +1596,9 @@ static int draw_prepare(mz_vk_ctx_t *c, const mz_vk_draw_t *d,
     pkey = key_mix(pkey, ps->blend_enable);
     pkey = key_mix(pkey, ps->src_blend);
     pkey = key_mix(pkey, ps->dst_blend);
+    pkey = key_mix(pkey, ps->depth_test);
+    pkey = key_mix(pkey, ps->depth_write);
+    pkey = key_mix(pkey, ps->depth_compare);
     out->pipe = pipe_get(c, d, pkey, &why);
     if (!out->pipe) { snprintf(err, errlen, "%s", why); return -1; }
 
@@ -1684,18 +1766,19 @@ static int draw_prepare(mz_vk_ctx_t *c, const mz_vk_draw_t *d,
  * where every pass with LOAD/STORE flushes the whole framebuffer. */
 static void rp_begin(mz_vk_ctx_t *c, int load, mz_vk_target_t *tgt,
                      uint32_t w, uint32_t h, uint32_t clear_rgba) {
-    VkClearValue cv;
+    VkClearValue cv[2];
     VkRenderPassBeginInfo rbi;
     VkViewport vp;
     VkRect2D sc;
     float fw = (float)w, fh = (float)h;
     int neg = c->has_m1;
 
-    memset(&cv, 0, sizeof cv);
-    cv.color.float32[0] = ((clear_rgba >> 24) & 255) / 255.0f;
-    cv.color.float32[1] = ((clear_rgba >> 16) & 255) / 255.0f;
-    cv.color.float32[2] = ((clear_rgba >> 8) & 255) / 255.0f;
-    cv.color.float32[3] = (clear_rgba & 255) / 255.0f;
+    memset(cv, 0, sizeof cv);
+    cv[0].color.float32[0] = ((clear_rgba >> 24) & 255) / 255.0f;
+    cv[0].color.float32[1] = ((clear_rgba >> 16) & 255) / 255.0f;
+    cv[0].color.float32[2] = ((clear_rgba >> 8) & 255) / 255.0f;
+    cv[0].color.float32[3] = (clear_rgba & 255) / 255.0f;
+    cv[1].depthStencil.depth = 1.0f;   /* D3DClear Z default */
     memset(&rbi, 0, sizeof rbi);
     rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rbi.renderPass = load ? c->rp_load : c->rp;
@@ -1704,8 +1787,8 @@ static void rp_begin(mz_vk_ctx_t *c, int load, mz_vk_target_t *tgt,
     rbi.renderArea.offset.y = 0;
     rbi.renderArea.extent.width = w;
     rbi.renderArea.extent.height = h;
-    rbi.clearValueCount = load ? 0 : 1;
-    rbi.pClearValues = load ? NULL : &cv;
+    rbi.clearValueCount = load ? 0 : 2;
+    rbi.pClearValues = load ? NULL : cv;
     c->a.vkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
 
     vp.x = 0.0f;

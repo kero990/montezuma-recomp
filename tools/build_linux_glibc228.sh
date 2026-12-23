@@ -69,7 +69,7 @@ EOF
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-COMMON_PKGS="ca-certificates curl xz-utils build-essential pkg-config"
+COMMON_PKGS="ca-certificates curl xz-utils build-essential pkg-config patchelf"
 if [ "$ARCH" = arm64 ]; then
     # gcc-aarch64-linux-gnu only Recommends the cross libc; without it the
     # linker cannot find Scrt1.o / crti.o / -lc.
@@ -187,13 +187,66 @@ if [ -n "$MAXGL" ] && [ "$(printf '%s\n%s\n' "$MAXGL" 2.28 | sort -V | tail -n 1
     exit 1
 fi
 
-# --- package ----------------------------------------------------------------
+# --- package: bundle SDL2 (+ its non-glibc deps) and set $ORIGIN rpath -------
+# Users should not have to install libsdl2-2.0-0 / libsdl2-ttf-2.0-0 by hand.
+# Walk DT_NEEDED recursively, copy every shared library we can find in the
+# target sysroot (excluding glibc/libm/libdl/libpthread/librt), and point both
+# the binary and the bundled libs at $ORIGIN with DT_RPATH.  System libraries
+# that were not unpacked into the sysroot (X11, Wayland, ALSA, Pulse on the
+# cross arm64 build) are left to the host, just like libvulkan.so.1.
 TMP=$(mktemp -d)
 STAGE="$TMP/montezuma-linux-${STAGE_ARCH}"
-mkdir -p "$STAGE"
+STAGE_LIB="$STAGE/lib"
+mkdir -p "$STAGE_LIB"
 cp "$BIN" "$STAGE/montezuma"
 cp "$SRC/tools/run-game-linux.sh" "$STAGE/run-game.sh"
 chmod +x "$STAGE/run-game.sh" "$STAGE/montezuma"
+
+if [ "$ARCH" = arm64 ]; then
+    READELF=aarch64-linux-gnu-readelf
+    SEARCH_DIRS=(/usr/lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu/pulseaudio
+                 /lib/aarch64-linux-gnu /usr/aarch64-linux-gnu/lib)
+else
+    READELF=readelf
+    SEARCH_DIRS=(/usr/lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu/pulseaudio
+                 /lib/x86_64-linux-gnu /usr/lib /lib)
+fi
+
+copy_deps() {
+    local elf="$1" depth="$2" soname d
+    [ "$depth" -gt 8 ] && return 0
+    local needed
+    needed=$("$READELF" -d "$elf" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\([^]]*\)\].*/\1/p')
+    for soname in $needed; do
+        case "$soname" in
+            libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|ld-linux*|linux-vdso*) continue ;;
+        esac
+        [ -f "$STAGE_LIB/$soname" ] && continue
+        for d in "${SEARCH_DIRS[@]}"; do
+            if [ -f "$d/$soname" ]; then
+                cp -L "$d/$soname" "$STAGE_LIB/$soname"
+                echo "   bundled $soname (from $d)"
+                copy_deps "$d/$soname" $((depth + 1))
+                break
+            fi
+        done
+    done
+}
+
+echo "== collecting runtime dependencies for ${ARCH}"
+copy_deps "$STAGE/montezuma" 0
+
+# DT_RPATH (not DT_RUNPATH) so the loader also resolves indirect dependencies
+# relative to the bundled lib directory; $ORIGIN is expanded per object.
+patchelf --force-rpath --set-rpath '$ORIGIN/lib' "$STAGE/montezuma"
+for f in "$STAGE_LIB"/*.so*; do
+    [ -f "$f" ] || continue
+    patchelf --force-rpath --set-rpath '$ORIGIN' "$f" 2>/dev/null || true
+done
+
+echo "== packaged libs: $(ls -1 "$STAGE_LIB" | wc -l)"
+readelf -d "$STAGE/montezuma" | grep -E 'NEEDED|RPATH|RUNPATH' || true
+
 mkdir -p "$OUT"
 TARBALL="$OUT/montezuma-linux-${STAGE_ARCH}.tar.gz"
 tar -czf "$TARBALL" -C "$TMP" "montezuma-linux-${STAGE_ARCH}"

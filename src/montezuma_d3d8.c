@@ -898,14 +898,15 @@ static int tex_alpha_valid(uint32_t tex_obj, uint32_t sst) {
  * XYZRHW|TEX1 (no diffuse) and plain XYZRHW|DIFFUSE.
  * iw = 1/w after the perspective divide, kept so the rasteriser can interpolate
  * u,v and colour perspective-correctly; 1.0 for pre-transformed XYZRHW input. */
-typedef struct { float x,y,z,rhw; uint32_t diffuse; float u,v; float u1,v1; float iw; } vtx_t;
+typedef struct { float x,y,z,rhw; uint32_t diffuse; float u,v; float u1,v1; float iw; float zs; } vtx_t;
 static vtx_t read_vertex(uint32_t base, int i, uint32_t stride, uint32_t fvf) {
-    vtx_t o = {0}; o.diffuse = 0xFFFFFFFFu; o.iw = 1.0f;
+    vtx_t o = {0}; o.diffuse = 0xFFFFFFFFu; o.iw = 1.0f; o.zs = 1.0f;
     uint8_t *p = (uint8_t *)hle_ptr(base + (uint32_t)i * stride);
     int off = 0;
     if (fvf & D3DFVF_XYZRHW) {
         memcpy(&o.x,p+off,4); memcpy(&o.y,p+off+4,4);
         memcpy(&o.z,p+off+8,4); memcpy(&o.rhw,p+off+12,4); off += 16;
+        o.zs = o.z;   /* already in viewport depth space [0..1] */
     } else if (fvf & D3DFVF_XYZ) {
         memcpy(&o.x,p+off,4); memcpy(&o.y,p+off+4,4); memcpy(&o.z,p+off+8,4);
         o.rhw = 1.0f; off += 12;
@@ -978,7 +979,6 @@ static int xform_vertex(d3d_dev_t *d, vtx_t *v) {
     float cy = x*m[1] + y*m[5] + z*m[9]  + m[13];
     float cz = x*m[2] + y*m[6] + z*m[10] + m[14];
     float cw = x*m[3] + y*m[7] + z*m[11] + m[15];
-    (void)cz;
     if (!(cw > 1e-6f)) {
         static int nrej;
         if (nrej < 4) {
@@ -992,6 +992,9 @@ static int xform_vertex(d3d_dev_t *d, vtx_t *v) {
     float nx = cx * iw, ny = cy * iw;
     v->x = (nx + 1.0f) * 0.5f * (float)d->vp_w + (float)d->vp_x;
     v->y = (1.0f - ny) * 0.5f * (float)d->vp_h + (float)d->vp_y;  /* D3D y grows down */
+    /* D3D NDC z in [-1,1] maps linearly into [MinZ, MaxZ] (normally 0..1). */
+    float ndc_z = cz * iw;
+    v->zs = d->vp_minz + (ndc_z * 0.5f + 0.5f) * (d->vp_maxz - d->vp_minz);
     v->iw = iw;
     return 1;
 }
@@ -1026,6 +1029,37 @@ static void blend_factors(uint32_t b, const float s[4], const float d[4], float 
  * and drop the pixel when the comparison fails. Only "< ref" was implemented
  * before, and it never ran because the state ids were wrong, so every cut-out
  * (statue shadows, foliage, light shafts) painted its transparent border. */
+/* ---- depth buffer (D3D8 ZENABLE / ZWRITEENABLE / ZFUNC) ----------------
+ * The game switches ZFUNC between LESSEQUAL(4) and ALWAYS(8) every frame and
+ * toggles ZWRITEENABLE around individual quads: VSF elements carry their
+ * layer in vertex Z, so depth testing is what keeps a modal panel in front of
+ * the board HUD. Without a depth buffer, later background quads punched
+ * through the golden-star / shop dialog. */
+static float *g_zbuf;
+static int g_zbuf_cap;
+static float *zbuf_ensure(int w, int h) {
+    int n = w * h;
+    if (n <= 0) return NULL;
+    if (n > g_zbuf_cap) {
+        float *p = (float *)realloc(g_zbuf, (size_t)n * sizeof(float));
+        if (!p) return NULL;
+        g_zbuf = p; g_zbuf_cap = n;
+    }
+    return g_zbuf;
+}
+static int zfunc_pass(uint32_t func, float z, float old) {
+    switch (func) {
+    case D3DCMP_NEVER:        return 0;
+    case D3DCMP_LESS:         return z <  old;
+    case D3DCMP_EQUAL:        return z == old;
+    case D3DCMP_LESSEQUAL:    return z <= old;
+    case D3DCMP_GREATER:      return z >  old;
+    case D3DCMP_NOTEQUAL:     return z != old;
+    case D3DCMP_GREATEREQUAL: return z >= old;
+    default:                  return 1;          /* D3DCMP_ALWAYS */
+    }
+}
+
 static int alpha_test_pass(uint32_t func, float a, uint32_t ref) {
     {   /* A/B switch while the alpha-test semantics are being validated. */
         static int off = -1;
@@ -1149,6 +1183,29 @@ static void stage_eval(const d3d_dev_t *d, int s, float cur[4],
 static void draw_tri_cpu(d3d_dev_t *d, vtx_t a, vtx_t b, vtx_t c, uint32_t tex) {
     if (!g_fb_va) return;
     g_tris_in++;
+    {   /* MONTEZUMA_ZTRACE: raw vertex z / rhw range, to see whether the game
+         * actually carries layer Z in the vertices. */
+        static int on = -1;
+        if (on < 0) on = getenv("MONTEZUMA_ZTRACE") != NULL;
+        if (on) {
+            static uint64_t n, rhw1;
+            static float zmin, zmax;
+            static int primed;
+            if (!primed) { primed = 1; zmin = 1e9f; zmax = -1e9f; }
+            float zs[3] = {a.z, b.z, c.z};
+            for (int k = 0; k < 3; ++k) {
+                if (zs[k] < zmin) zmin = zs[k];
+                if (zs[k] > zmax) zmax = zs[k];
+            }
+            if (a.rhw == 1.0f) ++rhw1;
+            if (++n >= 20000) {
+                fprintf(stderr, "[zval] f=%u n=%llu z=[%.4f,%.4f] rhw1=%llu fvf=%08X zen=%u zw=%u zf=%u\n",
+                        g_rt_frame, (unsigned long long)n, zmin, zmax,
+                        (unsigned long long)rhw1, d->fvf, d->zenable, d->zwrite, d->zfunc);
+                n = 0; rhw1 = 0; zmin = 1e9f; zmax = -1e9f;
+            }
+        }
+    }
     if (!(d->fvf & D3DFVF_XYZRHW) && (d->fvf & D3DFVF_XYZ)) {
         if (!xform_vertex(d, &a)) return;
         if (!xform_vertex(d, &b)) return;
@@ -1303,6 +1360,13 @@ static void draw_tri_cpu(d3d_dev_t *d, vtx_t a, vtx_t b, vtx_t c, uint32_t tex) 
          * XYZRHW input every iw is 1, so this degrades to plain affine. */
         float iw = w0*a.iw + w1*b.iw + w2*c.iw;
         if (iw <= 1e-9f) continue;
+        /* Early Z test: the game uses vertex Z to order VSF layers (Shop vs
+         * Quest), switching ZFUNC between LESSEQUAL and ALWAYS per quad. */
+        float zs = (w0*a.zs*a.iw + w1*b.zs*b.iw + w2*c.zs*c.iw) / iw;
+        static int noz = -1;
+        if (noz < 0) noz = getenv("MONTEZUMA_NOZTEST") != NULL;
+        if (!noz && d->zenable && g_zbuf &&
+            !zfunc_pass(d->zfunc, zs, g_zbuf[y * g_fb_w + x])) continue;
         float u = (w0*a.u*a.iw + w1*b.u*b.iw + w2*c.u*c.iw) / iw;
         float v = (w0*a.v*a.iw + w1*b.v*b.iw + w2*c.v*c.iw) / iw;
         float u1 = (w0*a.u1*a.iw + w1*b.u1*b.iw + w2*c.u1*c.iw) / iw;
@@ -1456,6 +1520,8 @@ static void draw_tri_cpu(d3d_dev_t *d, vtx_t a, vtx_t b, vtx_t c, uint32_t tex) 
          * swapped destination into the source, which is what turned the gem
          * glow cyan on a red token. */
         fb[y * (g_fb_pitch/4) + x] = col;
+        if (!noz && d->zenable && d->zwrite && g_zbuf)
+            g_zbuf[y * g_fb_w + x] = zs;
         g_px_drawn++;
     }
 }
@@ -1664,6 +1730,8 @@ static void dev_CreateDevice(void) {
          * set before the memset above and so were lost. */
         dv->texfactor = 0xFFFFFFFFu;
         dv->alphafunc = D3DCMP_ALWAYS;
+        dv->zenable = 1;    /* D3D8 default: D3DZB_TRUE */
+        dv->zwrite  = 1;    /* D3D8 default: TRUE */
         dv->zfunc = D3DCMP_LESSEQUAL;
         dv->srcblend = 2;   /* D3DBLEND_ONE */
         dv->dstblend = 1;   /* D3DBLEND_ZERO */
@@ -1690,6 +1758,9 @@ static void dev_CreateDevice(void) {
     dv->fb_va = fb; dv->fb_pitch = (uint32_t)pitch;
     g_fb_va = fb; g_fb_w = (int)w; g_fb_h = (int)h; g_fb_pitch = pitch;
     memset(hle_ptr(fb), 0, (size_t)pitch * h);
+    {   float *zb = zbuf_ensure(g_fb_w, g_fb_h);
+        if (zb) for (int i = 0; i < g_fb_w * g_fb_h; ++i) zb[i] = 1.0f;
+    }
     publish_frame();
     if (pp) MEM32(pp) = d;
     W("CreateDevice %ux%u -> obj 0x%08X fb 0x%08X\n", w, h, d, fb);
@@ -1851,8 +1922,22 @@ static void dv_BeginScene(void) { T("BeginScene\n"); RET(D3D_OK,1); }
 static void dv_EndScene(void) { extern uint32_t g_rt_frame; g_rt_frame++; publish_frame(); T("EndScene\n"); RET(D3D_OK,1); }
 static void dv_Clear(void) {
     /* (this, Count, pRects, Flags, Color, Z, Stencil) */
-    d3d_dev_t *d=devstate(A32(0)); uint32_t flags=A32(3), color=A32(4);
+    d3d_dev_t *d=devstate(A32(0)); uint32_t flags=A32(3), color=A32(4), zbits=A32(5);
     if (!g_fb_va) RET(D3D_OK,7);
+    {   /* MONTEZUMA_ZTRACE */
+        static int on = -1;
+        if (on < 0) on = getenv("MONTEZUMA_ZTRACE") != NULL;
+        if (on) {
+            static uint32_t seen[16]; static int nseen;
+            int i, dup = 0;
+            for (i = 0; i < nseen; ++i) if (seen[i] == flags) dup = 1;
+            if (!dup && nseen < 16) {
+                float zf; memcpy(&zf, &zbits, 4);
+                seen[nseen++] = flags;
+                fprintf(stderr, "[zclear] f=%u flags=%u z=%.3f\n", g_rt_frame, flags, zf);
+            }
+        }
+    }
     if (flags & D3DCLEAR_TARGET) {
         mz_render_clear(color);
         /* MONTEZUMA_NOCLEAR=1 skips the colour fill: the cheapest way to tell
@@ -1872,6 +1957,15 @@ static void dv_Clear(void) {
         } else {
             static int once;
             if (!once) { once = 1; W("[clear] skipped, colour would be %08X\n", color); }
+        }
+    }
+    if (flags & D3DCLEAR_ZBUFFER) {
+        float z;
+        memcpy(&z, &zbits, 4);
+        float *zb = zbuf_ensure(g_fb_w, g_fb_h);
+        if (zb) {
+            int n = g_fb_w * g_fb_h;
+            for (int i = 0; i < n; ++i) zb[i] = z;
         }
     }
     T("Clear flags=%u color=%08X\n",flags,color);
@@ -1980,6 +2074,21 @@ static void dv_SetRenderState(void) {
     case D3DRS_ZFUNC: d->zfunc=v; break;
     case D3DRS_DITHERENABLE: d->dither=v; break;
     case D3DRS_TEXTUREFACTOR: d->texfactor=v; break;
+    }
+    {   /* MONTEZUMA_ZTRACE: every change of the three Z states. D3D8 defaults
+         * are ZENABLE=1, ZWRITEENABLE=1, ZFUNC=LESSEQUAL(4), so even a game
+         * that never sets ZENABLE relies on depth testing unless it forces
+         * ZFUNC=ALWAYS(8). */
+        static int on = -1;
+        if (on < 0) on = getenv("MONTEZUMA_ZTRACE") != NULL;
+        if (on && (s == D3DRS_ZENABLE || s == D3DRS_ZWRITEENABLE || s == D3DRS_ZFUNC)) {
+            static uint32_t last[3] = {1, 1, 4};
+            int idx = s == D3DRS_ZENABLE ? 0 : s == D3DRS_ZWRITEENABLE ? 1 : 2;
+            if (last[idx] != v) {
+                fprintf(stderr, "[zstate] f=%u s=%u %u->%u\n", g_rt_frame, s, last[idx], v);
+                last[idx] = v;
+            }
+        }
     }
     {   /* MONTEZUMA_STAGETRACE also lists every render-state id the game
          * touches: an id we never store silently keeps its zero default, which
