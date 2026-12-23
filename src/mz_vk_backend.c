@@ -35,6 +35,7 @@
 #define MZ_MKDIR _mkdir
 #else
 #include <sys/stat.h>
+#include <unistd.h>
 #define MZ_MKDIR(d) mkdir((d), 0755)
 #endif
 
@@ -269,9 +270,11 @@ static void dump_one(uint64_t key, const mz_sg_programs_t *P,
     snprintf(path, sizeof path, "%s/%016llx.vert", g.dir, (unsigned long long)key);
     f = fopen(path, "wb");
     if (f) { fwrite(vs.data, 1, vs.len, f); fclose(f); }
+    else { static int warn; if (warn++ < 2) fprintf(stderr, "[vk] probe: cannot write %s\n", path); }
     snprintf(path, sizeof path, "%s/%016llx.frag", g.dir, (unsigned long long)key);
     f = fopen(path, "wb");
     if (f) { fwrite(ps.data, 1, ps.len, f); fclose(f); }
+    else { static int warn; if (warn++ < 2) fprintf(stderr, "[vk] probe: cannot write %s\n", path); }
 
     /* key VS_SM2_HEX PS_SM2_HEX fvf=... */
     n += (size_t)snprintf(line + n, sizeof line - n, "%016llx ", (unsigned long long)key);
@@ -288,6 +291,7 @@ static void dump_one(uint64_t key, const mz_sg_programs_t *P,
     snprintf(path, sizeof path, "%s/manifest.txt", g.dir);
     f = fopen(path, "a");
     if (f) { fwrite(line, 1, strlen(line), f); fclose(f); }
+    else { static int warn; if (warn++ < 2) fprintf(stderr, "[vk] probe: cannot write %s\n", path); }
 
     mz_sb_free(&vs);
     mz_sb_free(&ps);
@@ -1209,7 +1213,20 @@ void mz_vk_backend_init(void) {
     if (be && !strcmp(be, "vkprobe")) {
         g.mode = MODE_PROBE;
         dir = getenv("MONTEZUMA_VK_SHADERDIR");
-        snprintf(g.dir, sizeof g.dir, "%s", dir && *dir ? dir : "vk_shaders");
+        if (!dir || !*dir) dir = "vk_shaders";
+        /* hle_d3d8_init() runs before the host chdir()s to the game EXE
+         * directory.  A relative shader dir would be created in the launcher's
+         * cwd while every later dump_one() write lands in the game directory
+         * and silently fails.  Resolve it to an absolute path once, here. */
+        if (dir[0] == '/') {
+            snprintf(g.dir, sizeof g.dir, "%s", dir);
+        } else {
+            char cwd[768];
+            if (getcwd(cwd, sizeof cwd))
+                snprintf(g.dir, sizeof g.dir, "%s/%s", cwd, dir);
+            else
+                snprintf(g.dir, sizeof g.dir, "%s", dir);
+        }
         MZ_MKDIR(g.dir);
         {
             char path[768];
@@ -1218,7 +1235,7 @@ void mz_vk_backend_init(void) {
             f = fopen(path, "w");       /* truncate: one capture per run */
             if (f) fclose(f);
         }
-        fprintf(stderr, "[vk] probe mode: writing shaders to %s/\n", g.dir);
+        fprintf(stderr, "[vk] probe mode: writing shaders to %s (absolute path)\n", g.dir);
         mz_render_register(&g_be);
         return;
     }
