@@ -116,10 +116,54 @@ int hle_filetrace(void) {
     return on || hle_filetrace_on;
 }
 
+/* ---- opt-in file I/O cost accounting (HLE_FILESTATS=1) ----
+ * Tells a slow-storage host whether startup time is spent in opens, reads,
+ * seeks or writes, instead of guessing from the game's loading bar. */
+static int g_io_stats = -1;
+static uint64_t io_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+static struct { uint64_t n, bytes, us, miss; uint32_t min_b, max_b; }
+    g_io_open, g_io_read, g_io_write, g_io_seek;
+static uint64_t g_io_report_us;
+static void io_stats_dump(const char *at) {
+    fprintf(stderr, "[iostats] %s: open=%llu (miss %llu, %.1f ms)"
+            " read=%llu (%.2f MB, %.1f ms, avg %.0f B min %u max %u)"
+            " write=%llu (%.2f MB, %.1f ms) seek=%llu (%.1f ms)\n",
+            at,
+            (unsigned long long)g_io_open.n, (unsigned long long)g_io_open.miss,
+            g_io_open.us / 1000.0,
+            (unsigned long long)g_io_read.n, g_io_read.bytes / 1048576.0,
+            g_io_read.us / 1000.0,
+            g_io_read.n ? (double)g_io_read.bytes / (double)g_io_read.n : 0.0,
+            g_io_read.min_b, g_io_read.max_b,
+            (unsigned long long)g_io_write.n, g_io_write.bytes / 1048576.0,
+            g_io_write.us / 1000.0,
+            (unsigned long long)g_io_seek.n, g_io_seek.us / 1000.0);
+}
+static void io_stats_atexit(void) { io_stats_dump("exit"); }
+static uint64_t io_stats_tick(void) {
+    if (g_io_stats < 0) {
+        g_io_stats = getenv("HLE_FILESTATS") != NULL;
+        if (g_io_stats) atexit(io_stats_atexit);
+    }
+    if (!g_io_stats) return 0;
+    uint64_t now = io_now_us();
+    if (!g_io_report_us) g_io_report_us = now;
+    else if (now - g_io_report_us > 5000000ull) {
+        io_stats_dump("5s");
+        g_io_report_us = now;
+    }
+    return now;
+}
+
 /* CreateFileA(name,access,share,sa,disp,flags,template). access GENERIC_READ
  * 0x80000000, GENERIC_WRITE 0x40000000; disp CREATE_NEW 1, CREATE_ALWAYS 2,
  * OPEN_EXISTING 3, OPEN_ALWAYS 4, TRUNCATE_EXISTING 5. */
 static void k_CreateFileA(void) {
+    uint64_t t0 = io_stats_tick();
     const char *name = ASTR(0);
     uint32_t access = A32(1), disp = A32(4);
     char path[1024];
@@ -154,6 +198,11 @@ static void k_CreateFileA(void) {
     }
     if (fl & O_CREAT) mkdir_parents(path);
     int fd = open(path, fl | O_CLOEXEC, 0644);
+    if (t0) {
+        ++g_io_open.n;
+        if (fd < 0) ++g_io_open.miss;
+        g_io_open.us += io_now_us() - t0;
+    }
     if (hle_filetrace())
         fprintf(stderr, "[file] CreateFileA \"%s\" access=%08X disp=%u -> %s %s\n", name, access, disp, path, fd >= 0 ? "ok" : strerror(errno));
     if (fd < 0) { hle_set_last_error(errno_to_win(errno)); RET(INVALID_HANDLE, 7); }
@@ -203,7 +252,9 @@ static void k_CreateFileW(void) {   /* (name,access,share,sa,disp,flags,tmpl) */
     MEM32(g_esp + 4u) = hle_guest_strdup(u8);   /* arg0, as a guest VA */
     k_CreateFileA();
 }
-static void k_ReadFile(void) {                           /* (h,buf,n,&read,ovl) */    int fd = fd_of(A32(0));
+static void k_ReadFile(void) {                           /* (h,buf,n,&read,ovl) */
+    uint64_t t0 = io_stats_tick();
+    int fd = fd_of(A32(0));
     uint8_t *buf = (uint8_t *)APTR(1);
     uint32_t n = A32(2), *pr = (uint32_t *)APTR(3), got = 0;
     if (pr) *pr = 0;
@@ -214,10 +265,16 @@ static void k_ReadFile(void) {                           /* (h,buf,n,&read,ovl) 
         if (r <= 0) break;
         got += (uint32_t)r;
     }
+    if (t0) {
+        ++g_io_read.n, g_io_read.bytes += got, g_io_read.us += io_now_us() - t0;
+        if (!g_io_read.min_b || n < g_io_read.min_b) g_io_read.min_b = n;
+        if (n > g_io_read.max_b) g_io_read.max_b = n;
+    }
     if (pr) *pr = got;
     RET(1, 5);                                           /* EOF is success with 0 read */
 }
 static void k_WriteFile(void) {                          /* (h,buf,n,&written,ovl) */
+    uint64_t t0 = io_stats_tick();
     int fd = fd_of(A32(0));
     const uint8_t *buf = (const uint8_t *)APTR(1);
     uint32_t n = A32(2), *pw = (uint32_t *)APTR(3), put = 0;
@@ -229,15 +286,18 @@ static void k_WriteFile(void) {                          /* (h,buf,n,&written,ov
         if (r <= 0) break;
         put += (uint32_t)r;
     }
+    if (t0) ++g_io_write.n, g_io_write.bytes += put, g_io_write.us += io_now_us() - t0;
     if (pw) *pw = put;
     RET(put == n ? 1u : 0u, 5);
 }
 static void k_SetFilePointer(void) {                     /* (h,dist,&distHigh,method) -> new pos */
+    uint64_t t0 = io_stats_tick();
     int fd = fd_of(A32(0));
     int64_t dist = (int32_t)A32(1);
     uint32_t *hi = (uint32_t *)APTR(2), method = A32(3);
     if (hi) dist = (int64_t)(((uint64_t)*hi << 32) | A32(1));
     off_t r = fd >= 0 ? lseek(fd, (off_t)dist, method == 1 ? SEEK_CUR : method == 2 ? SEEK_END : SEEK_SET) : -1;
+    if (t0) ++g_io_seek.n, g_io_seek.us += io_now_us() - t0;
     if (r < 0) { hle_set_last_error(fd < 0 ? ERROR_INVALID_HANDLE : 131u /* NEGATIVE_SEEK */); RET(INVALID_HANDLE, 4); }
     if (hi) *hi = (uint32_t)((uint64_t)r >> 32);
     hle_set_last_error(0);
@@ -689,12 +749,64 @@ static void ini_stats_init(void) {
     static int once;
     if (!once) { once = 1; if (getenv("HLE_INI_STATS")) atexit(ini_stats_dump); }
 }
-static FILE *ini_open(const char *file, const char *mode) {
+
+/* A profile is queried repeatedly for the same keys (hundreds of times during
+ * startup). Reopening and rescanning it on every GetPrivateProfileStringA
+ * showed up in the startup profile (~7%). Keep the last few files in memory,
+ * validated by inode/size/mtime on each read; writes drop the cache. */
+#define INI_CACHE 8
+typedef struct {
     char path[1024];
-    if (!file) return NULL;
-    if (mode[0] == 'r') hle_host_path(file, path, sizeof path);
-    else { hle_host_path_for_write(file, path, sizeof path, mode[0] == 'a' || strchr(mode, '+') != NULL); hle_path_changed(); }
-    return fopen(path, mode);
+    dev_t dev; ino_t ino; off_t size;
+    int64_t mtime_sec; long mtime_nsec;
+    char *data; size_t len; unsigned gen;
+} ini_ent_t;
+static ini_ent_t g_ini[INI_CACHE];
+static unsigned g_ini_gen;
+static void ini_drop(void) {
+    for (int i = 0; i < INI_CACHE; i++) {
+        free(g_ini[i].data);
+        memset(&g_ini[i], 0, sizeof g_ini[i]);
+    }
+    ++g_ini_gen;
+}
+static const char *ini_read(const char *file, size_t *len_out) {
+    char path[1024];
+    if (!file || !hle_host_path(file, path, sizeof path)) return NULL;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 4 * 1024 * 1024) return NULL;
+    for (int i = 0; i < INI_CACHE; i++) {
+        ini_ent_t *e = &g_ini[i];
+        if (e->data && !strcmp(e->path, path) &&
+            e->dev == st.st_dev && e->ino == st.st_ino && e->size == st.st_size &&
+            e->mtime_sec == (int64_t)st.st_mtim.tv_sec &&
+            e->mtime_nsec == st.st_mtim.tv_nsec) {
+            e->gen = ++g_ini_gen;
+            *len_out = e->len;
+            return e->data;
+        }
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    size_t cap = (size_t)st.st_size + 1;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { fclose(f); return NULL; }
+    size_t n = fread(buf, 1, cap - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    int slot = 0;
+    for (int i = 0; i < INI_CACHE; i++) {
+        if (!g_ini[i].data) { slot = i; break; }
+        if (g_ini[i].gen < g_ini[slot].gen) slot = i;
+    }
+    ini_ent_t *e = &g_ini[slot];
+    free(e->data);
+    snprintf(e->path, sizeof e->path, "%s", path);
+    e->dev = st.st_dev, e->ino = st.st_ino, e->size = st.st_size;
+    e->mtime_sec = (int64_t)st.st_mtim.tv_sec, e->mtime_nsec = st.st_mtim.tv_nsec;
+    e->data = buf, e->len = n, e->gen = ++g_ini_gen;
+    *len_out = n;
+    return buf;
 }
 static int ini_section_name(const char *line, char *out, size_t n) {
     const char *p = line + 1, *e;
@@ -724,15 +836,20 @@ static void ini_unquote(char *v) {
     }
 }
 /* Last match in the section, for legacy files with appended duplicates. */
-static int ini_lookup(FILE *f, const char *sec, const char *key, char *out, size_t n) {
+static int ini_lookup(const char *text, size_t len, const char *sec, const char *key, char *out, size_t n) {
     char line[512], name[256];
     int inside = 0, found = 0;
-    size_t kl = strlen(key);
+    size_t kl = strlen(key), pos = 0;
     ini_stats_init();
     ++ini_read_calls;
-    rewind(f);
-    while (fgets(line, sizeof line, f)) {
+    while (pos < len) {
+        size_t start = pos, l;
+        while (pos < len && text[pos] != '\n') pos++;
+        l = pos - start;
+        if (pos < len) pos++;
         ++ini_lines_scanned;
+        if (l >= sizeof line) l = sizeof line - 1;
+        memcpy(line, text + start, l), line[l] = 0;
         if (line[0] == '[') {
             inside = ini_section_name(line, name, sizeof name) && !strcasecmp(name, sec);
             continue;
@@ -752,9 +869,9 @@ static void k_GetPrivateProfileStringA(void) {           /* (sec,key,def,buf,siz
     char *buf = ASTR(3); uint32_t size = A32(4); const char *file = ASTR(5);
     const char *val = def ? def : "";
     char out[512];
-    FILE *f = ini_open(file, "r");
-    if (f && sec && key && ini_lookup(f, sec, key, out, sizeof out)) val = out;
-    if (f) fclose(f);
+    size_t len = 0;
+    const char *text = ini_read(file, &len);
+    if (text && sec && key && ini_lookup(text, len, sec, key, out, sizeof out)) val = out;
     if (buf && size) { strncpy(buf, val, size - 1); buf[size - 1] = 0; }
     RET(buf ? (uint32_t)strlen(buf) : 0u, 6);
 }
@@ -762,10 +879,10 @@ static void k_GetPrivateProfileIntA(void) {              /* (sec,key,def,file) *
     char buf[512] = "", def[16];
     snprintf(def, sizeof def, "%d", (int)A32(2));
     const char *sec = ASTR(0), *key = ASTR(1), *file = ASTR(3);
-    FILE *f = ini_open(file, "r");
-    if (f && sec && key && ini_lookup(f, sec, key, buf, sizeof buf)) { /* got */ }
-    else snprintf(buf, sizeof buf, "%s", def);
-    if (f) fclose(f);
+    size_t len = 0;
+    const char *text = ini_read(file, &len);
+    if (!(text && sec && key && ini_lookup(text, len, sec, key, buf, sizeof buf)))
+        snprintf(buf, sizeof buf, "%s", def);
     RET((uint32_t)atoi(buf), 4);
 }
 /* Update the first copy of the key in its section and drop later copies. */
@@ -836,6 +953,7 @@ static void k_WritePrivateProfileStringA(void) {         /* (sec,key,val,file) *
             if (f) { fprintf(f, "[%s]\n%s=%s\n", sec, key, val ? val : ""); fclose(f); }
         }
         hle_path_changed();
+        ini_drop();
     }
     RET(1, 4);
 }

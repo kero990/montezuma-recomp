@@ -835,16 +835,19 @@ static uint32_t sample_tex(uint32_t tex_obj, float u, float v, uint32_t diffuse,
     return c;
 }
 
-/* D3DTADDRESS_*: WRAP 1, MIRROR 2, CLAMP 3, BORDER 4 (treated as clamp). */
+/* D3DTADDRESS_* (D3D8): WRAP 1, MIRROR 2, CLAMP 3, BORDER 4, MIRRORONCE 5.
+ * The hover glow explicitly sets CLAMP(3) on stage 1 so one radial spot
+ * stays inside the quad; mapping 3 to MIRROR repeated it as a grid of
+ * bright cells with dark seams. */
 static float addr_coord(float t, uint32_t mode) {
     switch (mode) {
-    case 2: case 4:                                   /* CLAMP */
-        return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
-    case 3: {                                         /* MIRROR */
+    case 2: {                                         /* MIRROR */
         float f = floorf(t * 0.5f);
         t -= 2.0f * f;
         return t > 1.0f ? 2.0f - t : t;
     }
+    case 3: case 4: case 5:                           /* CLAMP / BORDER / MIRRORONCE */
+        return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
     default:                                          /* WRAP */
         t -= floorf(t);
         return t >= 1.0f ? 0.0f : t;

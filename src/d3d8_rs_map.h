@@ -99,9 +99,10 @@ void mz_rs_emit(const mz_draw_state_t *st,
  *
  *  RESOLVED 2026-12-14: texture address modes (d->texaddu/texaddrv) are now
  *  in mz_draw_state_t, hashed by the trace backend, and emitted into
- *  sampler_state[][ADDRESSU/ADDRESSV] by mz_rs_emit().  See the semantic
- *  note in mz_rs_emit: the shim's mode values are deliberately reversed
- *  from the standard D3D8 enum, so conversion is not a plain copy.
+ *  sampler_state[][ADDRESSU/ADDRESSV] by mz_rs_emit().  The shim stores the
+ *  standard D3D8 D3DTEXTUREADDRESS enum (1=WRAP, 2=MIRROR, 3=CLAMP,
+ *  4=BORDER, 5=MIRRORONCE), so BORDER/MIRRORONCE are folded into CLAMP;
+ *  MIRROR and CLAMP are no longer swapped (that made the hover glow tile).
  *
  *  OPEN: `texture` is our guest COM-object VA of an IDirect3DTexture8;
  *  kit's HostD9Draw.sampler_texture[] wants a *resource id*.  A texture-

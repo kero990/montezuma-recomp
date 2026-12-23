@@ -27,6 +27,14 @@ on:
           - android
           - ios
           - all
+      lift_opt:
+        description: 'Lifted-code optimisation (test only; -O1 halves binary size and speeds startup, needs full playthrough)'
+        required: true
+        default: '-O0'
+        type: choice
+        options:
+          - '-O0'
+          - '-O1'
 
 permissions:
   contents: read
@@ -97,9 +105,12 @@ jobs:
           python3 tools/patch_dispatch.py --gen src/game/recomp/gen
       - name: "Build on Debian 10 (gcc 8.3, glibc 2.28 baseline)"
         if: matrix.enabled
+        env:
+          MONTEZUMA_LIFT_OPT: ${{ inputs.lift_opt }}
         run: |
           mkdir -p dist-linux
           docker run --rm \
+            -e MONTEZUMA_LIFT_OPT \
             -v "$GITHUB_WORKSPACE:/work" -w /work \
             -v "$GITHUB_WORKSPACE/dist-linux:/out" \
             debian:10 bash /work/tools/build_linux_glibc228.sh \

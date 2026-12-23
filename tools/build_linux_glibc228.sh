@@ -160,6 +160,11 @@ if [ "$ARCH" = arm64 ]; then
     # cross-linking, so let ld skip resolving symbols inside shared libraries.
     CMAKE_ARGS+=(-DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined)
 fi
+# Optional optimisation override for test builds (e.g. -O1 to measure startup
+# on slow boards). Default stays -O0; see CMakeLists.txt for the risk notes.
+if [ -n "${MONTEZUMA_LIFT_OPT:-}" ]; then
+    CMAKE_ARGS+=(-DMONTEZUMA_LIFT_OPT="$MONTEZUMA_LIFT_OPT")
+fi
 if ! cmake "${CMAKE_ARGS[@]}"; then
     echo "== CMakeError.log ==" >&2
     tail -n 120 "$BUILD/CMakeFiles/CMakeError.log" 2>/dev/null >&2 || true

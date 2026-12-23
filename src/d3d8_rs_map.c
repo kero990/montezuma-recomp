@@ -14,15 +14,14 @@ static void put(uint32_t *rs, uint8_t *set, uint32_t slot, uint32_t v) {
 
 /* Convert the shim's raw address-mode value into the D3D9 sampler enum.
  *
- * The CPU raster's addr_coord() (montezuma_d3d8.c) interprets the value as:
- *   2 or 4 -> CLAMP,  3 -> MIRROR,  everything else -> WRAP.
- * That is the REVERSE of the standard D3D8 D3DTEXTUREADDRESS enum
- * (1=WRAP, 2=MIRROR, 3=CLAMP, 4=BORDER) for the 2/3 cases.  A GPU backend
- * must reproduce what the CPU raster actually does, not what the guest
- * nominally asked for, so mirror the shim's behaviour here byte-for-byte. */
+ * The shim stores the standard D3D8 D3DTEXTUREADDRESS value unchanged
+ * (1=WRAP, 2=MIRROR, 3=CLAMP, 4=BORDER, 5=MIRRORONCE), which is the same
+ * numbering as MZ_TEXA_*.  MIRROR and CLAMP used to be swapped here to
+ * match the CPU raster's bug; fixing both together makes the hover glow
+ * clamp to one radial spot instead of repeating mirrored tiles. */
 static uint32_t shim_addr_to_sampler(uint32_t mode) {
-    if (mode == 2 || mode == 4) return MZ_TEXA_CLAMP;
-    if (mode == 3)              return MZ_TEXA_MIRROR;
+    if (mode == 2)                       return MZ_TEXA_MIRROR;
+    if (mode == 3 || mode == 4 || mode == 5) return MZ_TEXA_CLAMP;
     return MZ_TEXA_WRAP;                       /* 1 and anything else */
 }
 

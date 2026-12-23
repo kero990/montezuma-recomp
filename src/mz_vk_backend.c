@@ -1091,15 +1091,17 @@ static void vk_draw(void *ctx, const mz_draw_cmd_t *cmd) {
         d.clear = 0;
         d.pipe = &pipe;
         d.sampler_filter = (uint8_t)(cmd->st.texlin[0] ? 1 : 0);
-        d.sampler_addr_u = cmd->st.texaddu[0] == 3 ? 2
-                         : cmd->st.texaddu[0] == 2 || cmd->st.texaddu[0] == 4 ? 0 : 1;
-        d.sampler_addr_v = cmd->st.texaddrv[0] == 3 ? 2
-                         : cmd->st.texaddrv[0] == 2 || cmd->st.texaddrv[0] == 4 ? 0 : 1;
+        /* Normalise D3D8 D3DTEXTUREADDRESS (1=WRAP, 2=MIRROR, 3=CLAMP,
+         * 4=BORDER, 5=MIRRORONCE) to mz_vk's 0=CLAMP, 1=REPEAT, 2=MIRROR. */
+        d.sampler_addr_u = cmd->st.texaddu[0] == 2 ? 2
+                         : cmd->st.texaddu[0] >= 3 ? 0 : 1;
+        d.sampler_addr_v = cmd->st.texaddrv[0] == 2 ? 2
+                         : cmd->st.texaddrv[0] >= 3 ? 0 : 1;
         d.sampler1_filter = (uint8_t)(cmd->st.texlin[1] ? 1 : 0);
-        d.sampler1_addr_u = cmd->st.texaddu[1] == 3 ? 2
-                          : cmd->st.texaddu[1] == 2 || cmd->st.texaddu[1] == 4 ? 0 : 1;
-        d.sampler1_addr_v = cmd->st.texaddrv[1] == 3 ? 2
-                          : cmd->st.texaddrv[1] == 2 || cmd->st.texaddrv[1] == 4 ? 0 : 1;
+        d.sampler1_addr_u = cmd->st.texaddu[1] == 2 ? 2
+                          : cmd->st.texaddu[1] >= 3 ? 0 : 1;
+        d.sampler1_addr_v = cmd->st.texaddrv[1] == 2 ? 2
+                          : cmd->st.texaddrv[1] >= 3 ? 0 : 1;
         {
             uint64_t tp = g.stats_on ? mz_perf_now() : 0;
             rc = mz_vk_frame_draw(&d, err, sizeof err);
